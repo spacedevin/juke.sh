@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>juke.sh — WebGPU drum (dev)</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0a0508; overflow: hidden; touch-action: none; }
+    #gpu { width: 100vw; height: 100vh; display: block; }
+    #err { position: fixed; inset: 0; color: #f88; font: 14px/1.5 monospace; padding: 24px; white-space: pre-wrap; display: none; }
+  </style>
+</head>
+
+<body>
+  <canvas id="gpu"></canvas>
+  <pre id="err"></pre>
+  <script type="module" src="/src/boot.js"></script>
+</body>
+
+</html>

@@ -23,13 +23,19 @@ build-cards:
 test-cards:
     npm test --workspace=@spacedevin/juke-cards
 
-# --- bridges vendor bundle ---
+# --- WebGPU bridge (replaces Three.js vendor bundle) ---
 
-build-vendor:
-    npm run build --workspace=@spacedevin/juke-bridges
+build-webgpu:
+    cd "{{ justfile_directory() }}/packages/juke-webgpu" && \
+    {{ TISH }} build --target bytecode src/main.tish -o gen/chunk.bin && \
+    npm run build:spa
     mkdir -p "{{ justfile_directory() }}/packages/jukebox/public/dist"
-    cp "{{ justfile_directory() }}/packages/bridges/dist/vendor.js" \
+    cp "{{ justfile_directory() }}/packages/juke-webgpu/dist/vendor.js" \
        "{{ justfile_directory() }}/packages/jukebox/public/dist/vendor.js"
+    cp "{{ justfile_directory() }}/packages/juke-webgpu/vendor/tish_vm_bg.wasm" \
+       "{{ justfile_directory() }}/packages/jukebox/public/dist/tish_vm_bg.wasm"
+    cp "{{ justfile_directory() }}/packages/juke-webgpu/gen/chunk.bin" \
+       "{{ justfile_directory() }}/packages/jukebox/public/dist/chunk.bin"
 
 # Optional: prebuilt Lattish.js (not loaded by boot.js — runtime is inlined in jukebox.js)
 build-lattish-runtime:
@@ -103,6 +109,23 @@ run-hello-ios-sim:
 
 build-ios:
     cd "{{ justfile_directory() }}/packages/jukebox-ios" && npm install && npm run build
+
+# --- macOS native (Metal/MSL renderer — shares the iOS shader) ---
+
+MAC_JUKEBOX_DERIVED := justfile_directory() + "/target/mac-jukebox-derived"
+MAC_JUKEBOX_PROJECT := justfile_directory() + "/packages/jukebox-ios/macos-shell/JukeboxMac.xcodeproj"
+MAC_JUKEBOX_BUNDLE := "sh.juke.mac"
+
+build-mac:
+    cd "{{ justfile_directory() }}/packages/jukebox-ios" && npm install && npm run build:mac
+
+dev-jukebox-mac: build-mac
+    xcodebuild -project "{{ MAC_JUKEBOX_PROJECT }}" \
+      -scheme JukeboxMac \
+      -destination 'platform=macOS' \
+      -derivedDataPath "{{ MAC_JUKEBOX_DERIVED }}" \
+      build && \
+    open "{{ MAC_JUKEBOX_DERIVED }}/Build/Products/Debug/JukeboxMac.app"
 
 # Download Google Fonts used by card art (also runs via jukebox-ios prebuild).
 download-jukebox-fonts:

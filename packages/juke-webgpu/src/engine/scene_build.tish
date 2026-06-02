@@ -1,0 +1,470 @@
+// scene_build.tish — builds the drum geometry GPU buffers from layout params. Direct port
+// of the Metal renderer's build_drum_batches + push_quad / build_cylinder_ring /
+// push_bracket_box (tish-juke-scene/src/renderer.rs). SolidVertex is interleaved
+// [pos.xyz, color.rgb, emissive, normal.xyz, flags] = 11 floats / 44 bytes.
+
+let PI = 3.141592653589793
+
+// `flags` is repurposed as metalness (Three.js metalness per material). MSL ignores it;
+// WGSL reads it as the PBR metalness coefficient. This is a divergent enhancement on the
+// web side — the MSL twin keeps the simpler emissive-only material model.
+fn pushVert(v, px, py, pz, color, em, n, metalness) {
+  v.push(px); v.push(py); v.push(pz)
+  v.push(color[0]); v.push(color[1]); v.push(color[2])
+  v.push(em)
+  v.push(n[0]); v.push(n[1]); v.push(n[2])
+  v.push(metalness)
+}
+
+fn radialNormal(angle) {
+  return [Math.cos(angle), 0.0, Math.sin(angle)]
+}
+
+fn pushQuad(v, idx, p0, p1, p2, p3, color, em, n, metalness) {
+  let base = v.length / 11
+  pushVert(v, p0[0], p0[1], p0[2], color, em, n, metalness)
+  pushVert(v, p1[0], p1[1], p1[2], color, em, n, metalness)
+  pushVert(v, p2[0], p2[1], p2[2], color, em, n, metalness)
+  pushVert(v, p3[0], p3[1], p3[2], color, em, n, metalness)
+  idx.push(base); idx.push(base + 1); idx.push(base + 2)
+  idx.push(base); idx.push(base + 2); idx.push(base + 3)
+}
+
+// True 3D torus (donut) lying horizontally at height y. Mirrors Three.js TorusGeometry
+// rotated by Pi/2 around X — what three-scene.js uses for gold rims, neon rings, and row
+// dividers. `majorR` = distance from drum axis to tube center, `tubeR` = tube radius.
+fn buildTorus(v, idx, majorR, y, tubeR, color, em, majorSegs, minorSegs, metalness) {
+  let base = v.length / 11
+  // Vertices: (majorSegs+1) * (minorSegs+1) grid in (theta, phi).
+  let i = 0
+  while (i <= majorSegs) {
+    let theta = (i / majorSegs) * PI * 2.0
+    let ct = Math.cos(theta)
+    let st = Math.sin(theta)
+    let j = 0
+    while (j <= minorSegs) {
+      let phi = (j / minorSegs) * PI * 2.0
+      let cp = Math.cos(phi)
+      let sp = Math.sin(phi)
+      let rr = majorR + tubeR * cp
+      let x = rr * ct
+      let vy = y + tubeR * sp
+      let z = rr * st
+      // Outward normal from the tube centerline.
+      let n = [cp * ct, sp, cp * st]
+      pushVert(v, x, vy, z, color, em, n, metalness)
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let stride = minorSegs + 1
+  // Quads stitched across the (theta, phi) grid.
+  let ii = 0
+  while (ii < majorSegs) {
+    let jj = 0
+    while (jj < minorSegs) {
+      let a = base + ii * stride + jj
+      let b = base + (ii + 1) * stride + jj
+      let c = base + (ii + 1) * stride + (jj + 1)
+      let d = base + ii * stride + (jj + 1)
+      idx.push(a); idx.push(b); idx.push(c)
+      idx.push(a); idx.push(c); idx.push(d)
+      jj = jj + 1
+    }
+    ii = ii + 1
+  }
+}
+
+// Backwards-compat: thin flat band (used for nothing on the drum now — kept for any
+// callers that want a non-torus ring profile).
+fn buildCylinderRing(v, idx, radius, y, tube, color, em, segments, metalness) {
+  let inner = radius - tube * 0.5
+  let outer = radius + tube * 0.5
+  let seg = 0
+  while (seg < segments) {
+    let a0 = (seg / segments) * PI * 2.0
+    let a1 = ((seg + 1) / segments) * PI * 2.0
+    pushQuad(v, idx,
+      [Math.cos(a0) * inner, y - tube * 0.5, Math.sin(a0) * inner],
+      [Math.cos(a1) * inner, y - tube * 0.5, Math.sin(a1) * inner],
+      [Math.cos(a1) * outer, y + tube * 0.5, Math.sin(a1) * outer],
+      [Math.cos(a0) * outer, y + tube * 0.5, Math.sin(a0) * outer],
+      color, em, radialNormal((a0 + a1) * 0.5), metalness)
+    seg = seg + 1
+  }
+}
+
+fn pushBracketBox(v, idx, center, theta, hw, hh, hd, color, em, metalness) {
+  let c = Math.cos(theta)
+  let s = Math.sin(theta)
+  let locals = [
+    [0.0 - hw, 0.0 - hh, 0.0 - hd], [hw, 0.0 - hh, 0.0 - hd], [hw, hh, 0.0 - hd], [0.0 - hw, hh, 0.0 - hd],
+    [0.0 - hw, 0.0 - hh, hd], [hw, 0.0 - hh, hd], [hw, hh, hd], [0.0 - hw, hh, hd]
+  ]
+  let base = v.length / 11
+  let n = radialNormal(theta)
+  let k = 0
+  while (k < 8) {
+    let lp = locals[k]
+    let rx = c * lp[0] + s * lp[2]
+    let rz = (0.0 - s) * lp[0] + c * lp[2]
+    pushVert(v, rx + center[0], lp[1] + center[1], rz + center[2], color, em, n, metalness)
+    k = k + 1
+  }
+  let tris = [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 2, 6, 7, 2, 7, 3, 0, 3, 7, 0, 7, 4, 1, 5, 6, 1, 6, 2]
+  let t = 0
+  while (t < tris.length) {
+    idx.push(base + tris[t])
+    t = t + 1
+  }
+}
+
+// TexVertex stride 48: pos(3) uv(2) slot_index(1) local_uv(2) is_empty(1) normal(3) = 12 floats
+fn pushTex(v, px, py, pz, u, uv, si, lu, lv, empty, nx, ny, nz) {
+  v.push(px); v.push(py); v.push(pz)
+  v.push(u);  v.push(uv)
+  v.push(si)
+  v.push(lu); v.push(lv)
+  v.push(empty)
+  v.push(nx); v.push(ny); v.push(nz)
+}
+
+fn transformCardPoint(lx, ly, lz, cx, cy, cz, theta) {
+  // Match three-scene.js: cards are at R+0.05 (set in caller), no extra surface push.
+  // The MSL port pushed cards another 0.08 outward to put them in front of brackets,
+  // but that hid the chrome/aluminum/teal metallic accents. The Three.js convention
+  // keeps cards on the drum surface so the brackets visibly stand in front.
+  let c = Math.cos(theta)
+  let s = Math.sin(theta)
+  let rx = c * lx + s * lz
+  let rz = (0.0 - s) * lx + c * lz
+  return [rx + cx, ly + cy, rz + cz]
+}
+
+// Build card mesh entirely from scene params — no JS array iteration needed.
+// Mirrors renderer.rs build_card_mesh + scene_data.rs slot positions.
+// Atlas UVs: atlas is cols×CELL_W wide, rows×CELL_H tall → u = c/cols, v = r/rows.
+export fn buildCardMesh(gpu, cols, rows, radius) {
+  let CARD_W = 3.2
+  let CARD_H = 1.25
+  let CARD_GAP = 0.3
+  let ROW_SPACING = 1.4
+  // three-scene.js:697 — cards sit at R+0.05 so brackets at R+0.12 are visibly in front.
+  let CARD_RADIAL_OFFSET = 0.05
+  let hw = CARD_W * 0.5
+  let hh = CARD_H * 0.5
+  // localPositions / localUVs matching renderer.rs build_card_mesh
+  let locals = [[0.0 - hw, 0.0 - hh, 0.0], [hw, 0.0 - hh, 0.0], [hw, hh, 0.0], [0.0 - hw, hh, 0.0]]
+  let localUvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
+  let colAngle = (PI * 2.0) / cols
+  let startY = (rows * ROW_SPACING) / 2.0 - ROW_SPACING / 2.0
+  let v = []
+  let idx = []
+  let slotIndex = 0
+  let r = 0
+  while (r < rows) {
+    let c = 0
+    while (c < cols) {
+      let theta = (0.0 - PI) + c * colAngle + colAngle / 2.0
+      let cx = Math.sin(theta) * (radius + CARD_RADIAL_OFFSET)
+      let cz = Math.cos(theta) * (radius + CARD_RADIAL_OFFSET)
+      let cy = startY - r * ROW_SPACING
+      // Atlas UVs: atlas is cols*CELL_W wide and rows*CELL_H tall.
+      let u0 = c / cols
+      let u1 = (c + 1) / cols
+      let v0 = r / rows
+      let v1 = (r + 1) / rows
+      let nx = Math.sin(theta)
+      let nz = Math.cos(theta)
+      let vbase = v.length / 12
+      let si = slotIndex
+      let k = 0
+      while (k < 4) {
+        let lp = locals[k]
+        let wp = transformCardPoint(lp[0], lp[1], lp[2], cx, cy, cz, theta)
+        let lu = localUvs[k][0]
+        let lv = localUvs[k][1]
+        let u = u0 + (u1 - u0) * lu
+        let vv = v0 + (v1 - v0) * lv
+        pushTex(v, wp[0], wp[1], wp[2], u, vv, si, lu, lv, 0.0, nx, 0.0, nz)
+        k = k + 1
+      }
+      idx.push(vbase); idx.push(vbase + 1); idx.push(vbase + 2)
+      idx.push(vbase); idx.push(vbase + 2); idx.push(vbase + 3)
+      slotIndex = slotIndex + 1
+      c = c + 1
+    }
+    r = r + 1
+  }
+  if (v.length === 0) { return null }
+  let vbuf = gpu.createBuffer(v.length * 4, gpu.BUFFER.VERTEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferF32(vbuf, 0, v)
+  let ibuf = gpu.createBuffer(idx.length * 2, gpu.BUFFER.INDEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferU16(ibuf, 0, idx)
+  return { vbuf: vbuf, ibuf: ibuf, indexCount: idx.length, slotCount: slotIndex }
+}
+
+// Category labels — one quad per column at the bottom rim, sampling row (c % catN) of a
+// stacked atlas. Port of three-scene.js category InstancedMesh. Shares the card vertex
+// layout (stride 48). Plane is CARD_W*0.9 × 0.6 at y = -startY - ROW_SPACING.
+export fn buildCategoryMesh(gpu, cols, rows, radius, catN) {
+  if (catN < 1) { return null }
+  let CARD_W = 3.2
+  let ROW_SPACING = 1.4
+  let labelHW = (CARD_W * 0.9) * 0.5
+  let labelHH = 0.6 * 0.5
+  let locals = [[0.0 - labelHW, 0.0 - labelHH, 0.0], [labelHW, 0.0 - labelHH, 0.0], [labelHW, labelHH, 0.0], [0.0 - labelHW, labelHH, 0.0]]
+  let localUvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
+  let colAngle = (PI * 2.0) / cols
+  let startY = (rows * ROW_SPACING) / 2.0 - ROW_SPACING / 2.0
+  let bottomY = (0.0 - startY) - ROW_SPACING
+  let v = []
+  let idx = []
+  let c = 0
+  while (c < cols) {
+    let theta = (0.0 - PI) + c * colAngle + colAngle / 2.0
+    let cx = Math.sin(theta) * (radius + 0.1)
+    let cz = Math.cos(theta) * (radius + 0.1)
+    let rowIdx = c % catN
+    let v0 = rowIdx / catN
+    let v1 = (rowIdx + 1) / catN
+    let nx = Math.sin(theta)
+    let nz = Math.cos(theta)
+    let cc = Math.cos(theta)
+    let ss = Math.sin(theta)
+    let vbase = v.length / 12
+    let k = 0
+    while (k < 4) {
+      let lp = locals[k]
+      let rx = cc * lp[0] + ss * lp[2]
+      let rz = (0.0 - ss) * lp[0] + cc * lp[2]
+      let lu = localUvs[k][0]
+      let lv = localUvs[k][1]
+      let uu = lu
+      let vv = v0 + (v1 - v0) * lv
+      pushTex(v, rx + cx, lp[1] + bottomY, rz + cz, uu, vv, 0.0, lu, lv, 0.0, nx, 0.0, nz)
+      k = k + 1
+    }
+    idx.push(vbase); idx.push(vbase + 1); idx.push(vbase + 2)
+    idx.push(vbase); idx.push(vbase + 2); idx.push(vbase + 3)
+    c = c + 1
+  }
+  if (v.length === 0) { return null }
+  let vbuf = gpu.createBuffer(v.length * 4, gpu.BUFFER.VERTEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferF32(vbuf, 0, v)
+  let ibuf = gpu.createBuffer(idx.length * 2, gpu.BUFFER.INDEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferU16(ibuf, 0, idx)
+  return { vbuf: vbuf, ibuf: ibuf, indexCount: idx.length }
+}
+
+// FloorVertex: pos(3) uv(2) = 5 floats, stride 20.
+// TESSELLATED grid — the manual project() has no hardware near-plane clipping, so a single
+// giant quad whose far corners are behind the camera projects degenerate and never
+// rasterizes. A grid means the visible cells (in front of the camera) are small complete
+// quads that project correctly; only the thin band straddling the near plane is lost.
+export fn buildFloorMesh(gpu, floorY) {
+  let h = 160.0
+  // Checker cell size in world units. ~1.5 to match three-scene.js's fine floor tiling.
+  let tile = 1.5
+  let segs = 64                 // 64×64 cells → ~5-unit cells over a 320-unit plane
+  let v = []
+  let idx = []
+  let step = (2.0 * h) / segs
+  let j = 0
+  while (j <= segs) {
+    let z = (0.0 - h) + j * step
+    let i = 0
+    while (i <= segs) {
+      let x = (0.0 - h) + i * step
+      v.push(x); v.push(floorY); v.push(z)
+      v.push(x / tile); v.push(z / tile)
+      i = i + 1
+    }
+    j = j + 1
+  }
+  let stride = segs + 1
+  let jj = 0
+  while (jj < segs) {
+    let ii = 0
+    while (ii < segs) {
+      let a = jj * stride + ii
+      let b = jj * stride + (ii + 1)
+      let c = (jj + 1) * stride + (ii + 1)
+      let d = (jj + 1) * stride + ii
+      // CCW from +Y so the up-facing side is front.
+      idx.push(a); idx.push(d); idx.push(c)
+      idx.push(a); idx.push(c); idx.push(b)
+      ii = ii + 1
+    }
+    jj = jj + 1
+  }
+  let vbuf = gpu.createBuffer(v.length * 4, gpu.BUFFER.VERTEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferF32(vbuf, 0, v)
+  let ibuf = gpu.createBuffer(idx.length * 2, gpu.BUFFER.INDEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferU16(ibuf, 0, idx)
+  return { vbuf: vbuf, ibuf: ibuf, indexCount: idx.length }
+}
+
+// TrackerVertex: pos(3) intensity(1) = 4 floats, stride 16.
+// Octahedron approximating a sphere, 8 triangles — identical to renderer.rs append_sphere.
+fn appendSphere(v, idx, cx, cy, cz, r, intensity) {
+  let base = v.length / 4
+  v.push(cx);     v.push(cy + r); v.push(cz);     v.push(intensity)
+  v.push(cx);     v.push(cy - r); v.push(cz);     v.push(intensity)
+  v.push(cx + r); v.push(cy);     v.push(cz);     v.push(intensity)
+  v.push(cx - r); v.push(cy);     v.push(cz);     v.push(intensity)
+  v.push(cx);     v.push(cy);     v.push(cz + r); v.push(intensity)
+  v.push(cx);     v.push(cy);     v.push(cz - r); v.push(intensity)
+  let tris = [0,2,4, 0,4,3, 0,3,5, 0,5,2, 1,4,2, 1,3,4, 1,5,3, 1,2,5]
+  let t = 0
+  while (t < tris.length) {
+    idx.push(base + tris[t])
+    t = t + 1
+  }
+}
+
+// trackers: flat [x,y,z,intensity, x,y,z,intensity, ...] for up to 4 spheres.
+// radius 0.07, intensity scaled 0..1.5 as in renderer.rs build_tracker_mesh.
+export fn buildTrackerMesh(gpu, trackers) {
+  let v = []
+  let idx = []
+  let i = 0
+  while (i < 4) {
+    let base = i * 4
+    let intensity = trackers[base + 3]
+    if (intensity > 0.001) {
+      let scaled = intensity / 24.0
+      if (scaled < 0.05) { scaled = 0.05 }
+      if (scaled > 1.5) { scaled = 1.5 }
+      appendSphere(v, idx, trackers[base], trackers[base + 1], trackers[base + 2], 0.07, scaled)
+    }
+    i = i + 1
+  }
+  if (v.length === 0) { return null }
+  let vbuf = gpu.createBuffer(v.length * 4, gpu.BUFFER.VERTEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferF32(vbuf, 0, v)
+  let ibuf = gpu.createBuffer(idx.length * 2, gpu.BUFFER.INDEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferU16(ibuf, 0, idx)
+  return { vbuf: vbuf, ibuf: ibuf, indexCount: idx.length }
+}
+
+fn makeBatch(gpu, v, idx, glass) {
+  let vbuf = gpu.createBuffer(v.length * 4, gpu.BUFFER.VERTEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferF32(vbuf, 0, v)
+  let ibuf = gpu.createBuffer(idx.length * 2, gpu.BUFFER.INDEX | gpu.BUFFER.COPY_DST)
+  gpu.writeBufferU16(ibuf, 0, idx)
+  return { vbuf: vbuf, ibuf: ibuf, indexCount: idx.length, glass: glass }
+}
+
+// Returns [bodyBatch, goldBatch, neonBatch, bracketBatch]. (Glass shell is Phase 4.)
+export fn buildDrumBatches(gpu, radius, halfH, cols, rows) {
+  let segments = 48
+  let ROW_SPACING = 1.4
+  let batches = []
+
+  // Metalness per three-scene.js material definitions:
+  //   drumMaterial 0.7, goldMaterial 1.0, neon (no metal) 0.0,
+  //   tealMaterial 0.4, aluminumMat 0.9, chromeMat 1.0,
+  //   whiteBracketMat 0.2 (row dividers), glass shell 0.9.
+
+  // Body cylinder — drumMaterial metalness 0.7. Three.js: CylinderGeometry of height
+  // HEIGHT_TOTAL - 1, leaving 0.5 of headroom at top/bottom for the gold rim tori.
+  let bv = []
+  let bi = []
+  let bodyColor = [0.07, 0.07, 0.07]
+  let bodyHalfH = halfH - 0.5
+  let bodyR = radius + 0.02
+  let seg = 0
+  while (seg < segments) {
+    let a0 = (seg / segments) * PI * 2.0
+    let a1 = ((seg + 1) / segments) * PI * 2.0
+    pushQuad(bv, bi,
+      [Math.cos(a0) * bodyR, 0.0 - bodyHalfH, Math.sin(a0) * bodyR],
+      [Math.cos(a1) * bodyR, 0.0 - bodyHalfH, Math.sin(a1) * bodyR],
+      [Math.cos(a1) * bodyR, bodyHalfH, Math.sin(a1) * bodyR],
+      [Math.cos(a0) * bodyR, bodyHalfH, Math.sin(a0) * bodyR],
+      bodyColor, 0.0, radialNormal((a0 + a1) * 0.5), 0.7)
+    seg = seg + 1
+  }
+  batches.push(makeBatch(gpu, bv, bi, false))
+
+  // Gold rims — three-scene.js:285 TorusGeometry(R+0.2, 0.6, 16, 64), metalness 1.0.
+  // 3D donut, not a flat band. This is what was visually missing.
+  let gv = []
+  let gi = []
+  let gold = [0.9, 0.71, 0.36]
+  buildTorus(gv, gi, radius + 0.2, halfH, 0.6, gold, 0.55, 64, 16, 1.0)
+  buildTorus(gv, gi, radius + 0.2, 0.0 - halfH, 0.6, gold, 0.55, 64, 16, 1.0)
+  batches.push(makeBatch(gpu, gv, gi, false))
+
+  // Neon rings — three-scene.js:294 TorusGeometry(R+1.2, 0.15, 16, 64), emissive 2.0.
+  let nv = []
+  let ni = []
+  buildTorus(nv, ni, radius + 1.2, halfH + 0.5, 0.15, [0.0, 1.0, 1.0], 2.0, 64, 16, 0.0)
+  buildTorus(nv, ni, radius + 1.2, 0.0 - halfH - 0.5, 0.15, [1.0, 0.0, 1.0], 2.0, 64, 16, 0.0)
+  batches.push(makeBatch(gpu, nv, ni, false))
+
+  // Brackets — teal/aluminum/chrome with proper metalness per Three.js.
+  let kv = []
+  let ki = []
+  let colAngle = (2.0 * PI) / cols
+  if (cols < 1) { colAngle = 2.0 * PI }
+  let bracketH = halfH - 1.0
+  let i = 0
+  while (i < cols) {
+    let theta = i * colAngle
+    let cx = Math.sin(theta) * (radius + 0.12)
+    let cz = Math.cos(theta) * (radius + 0.12)
+    if ((i % 2) === 0) {
+      // teal box: metalness 0.4
+      pushBracketBox(kv, ki, [cx, 0.0, cz], theta, 0.25, bracketH, 0.2, [0.0, 0.4, 0.4], 0.0, 0.4)
+      let dxs = [0.0 - 0.15, 0.15]
+      let d = 0
+      while (d < 2) {
+        let dx = dxs[d]
+        let rx = dx * Math.cos(theta) + 0.2 * Math.sin(theta)
+        let rz = (0.0 - dx) * Math.sin(theta) + 0.2 * Math.cos(theta)
+        // chrome pipes: metalness 1.0
+        pushBracketBox(kv, ki, [cx + rx, 0.0, cz + rz], theta, 0.02, bracketH, 0.02, [0.93, 0.93, 0.93], 0.15, 1.0)
+        d = d + 1
+      }
+    } else {
+      // aluminum base: metalness 0.9
+      pushBracketBox(kv, ki, [cx, 0.0, cz], theta, 0.15, bracketH, 0.075, [0.67, 0.67, 0.67], 0.08, 0.9)
+      // chrome spine: metalness 1.0
+      pushBracketBox(kv, ki, [cx + 0.1 * Math.sin(theta), 0.0, cz + 0.1 * Math.cos(theta)], theta,
+        0.05, bracketH, 0.04, [0.93, 0.93, 0.93], 0.15, 1.0)
+    }
+    i = i + 1
+  }
+  // Row divider rings — three-scene.js:359 TorusGeometry(R+0.08, 0.1, 8, 32),
+  // whiteBracketMat metalness 0.2. Each row gets a 3D donut divider.
+  let startY = (rows * ROW_SPACING) / 2.0 - ROW_SPACING / 2.0
+  let r = 0
+  while (r <= rows) {
+    let y = startY - r * ROW_SPACING + ROW_SPACING / 2.0
+    buildTorus(kv, ki, radius + 0.08, y, 0.1, [0.94, 0.94, 0.94], 0.08, 32, 8, 0.2)
+    r = r + 1
+  }
+  batches.push(makeBatch(gpu, kv, ki, false))
+
+  // Glass shell (index 4) — outer cylinder, alpha-blended, drawn last. Matches Rust batch[4].
+  let glv = []
+  let gli = []
+  let glassR = radius + 1.6
+  seg = 0
+  while (seg < segments) {
+    let a0 = (seg / segments) * PI * 2.0
+    let a1 = ((seg + 1) / segments) * PI * 2.0
+    pushQuad(glv, gli,
+      [Math.cos(a0) * glassR, 0.0 - halfH - 1.0, Math.sin(a0) * glassR],
+      [Math.cos(a1) * glassR, 0.0 - halfH - 1.0, Math.sin(a1) * glassR],
+      [Math.cos(a1) * glassR, halfH + 1.0, Math.sin(a1) * glassR],
+      [Math.cos(a0) * glassR, halfH + 1.0, Math.sin(a0) * glassR],
+      [0.9, 0.9, 0.95], 0.05, radialNormal((a0 + a1) * 0.5), 0.9)
+    seg = seg + 1
+  }
+  batches.push(makeBatch(gpu, glv, gli, true))
+
+  return batches
+}

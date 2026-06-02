@@ -1,0 +1,23 @@
+{
+  "name": "@spacedevin/juke-webgpu",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "PIF",
+  "description": "juke.sh WebGPU renderer — drum scene written in tish, compiled to bytecode, run on a wasm VM, rendered with WebGPU (WGSL), bundled with Vite. The native (iOS/macOS) twin lives in tish-juke-scene (Metal/MSL).",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "build:runtime": "bash build-runtime.sh",
+    "build:spa": "node build-spa.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "binaryen": "^130.0.0",
+    "esbuild": "^0.25.0",
+    "vite": "^8.0.14"
+  }
+}

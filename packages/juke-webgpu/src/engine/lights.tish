@@ -1,0 +1,199 @@
+// lights.tish — diner↔rink light blend + neon color animation + SceneUniforms packing.
+// Ports tish-juke-scene/src/lights.rs (advance_lights) and renderer.rs
+// (compute_neon_colors, the SceneUniforms field order). packScene emits the same flat
+// f32[96] the Metal renderer writes, so scene_common.wgsl reads an identical layout.
+
+let AMBIENT_WARM = [1.0, 0.690196, 0.376471]   // 0xffb060
+let CAM_LIGHT_WARM = [1.0, 0.721569, 0.470588] // 0xffb878
+let LED_BASE = [1.0, 0.835294, 0.501961]       // 0xffd580
+
+fn lerp(a, b, t) { return a + (b - a) * t }
+fn lerp3(a, b, t) {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+fn ftt(fit, tight, z) { return fit + (tight - fit) * z }
+fn fract(x) { return x - Math.floor(x) }
+
+fn hue2rgb(p, q, t) {
+  let tt = t
+  if (tt < 0.0) { tt = tt + 1.0 }
+  if (tt > 1.0) { tt = tt - 1.0 }
+  if (tt < 0.166666667) { return p + (q - p) * 6.0 * tt }
+  if (tt < 0.5) { return q }
+  if (tt < 0.666666667) { return p + (q - p) * (0.666666667 - tt) * 6.0 }
+  return p
+}
+
+fn hslToRgb(h, s, l) {
+  if (s < 0.000001) { return [l, l, l] }
+  let q = l + s - l * s
+  if (l < 0.5) { q = l * (1.0 + s) }
+  let p = 2.0 * l - q
+  return [hue2rgb(p, q, h + 0.333333333), hue2rgb(p, q, h), hue2rgb(p, q, h - 0.333333333)]
+}
+
+export fn createLights() {
+  return {
+    hemi: 0.0, dir: 0.0, ambient: 0.0, cam: 0.0,
+    fillWhite: 0.0, fillAmber: 0.0, fillPink: 0.0, fillFront: 0.0, point: 0.0,
+    ambColor: [1.0, 1.0, 1.0], camColor: [1.0, 1.0, 1.0],
+    point1: [0.0, 1.0, 1.0], point2: [1.0, 0.0, 1.0], led: LED_BASE
+  }
+}
+
+// Returns [color1, color2] — the animated neon point colors (raw targets).
+export fn computeNeonColors(time, lighting, hasActive, accent, bg, alt) {
+  let r1 = [0.0, 0.0, 0.0]
+  let r2 = [0.0, 0.0, 0.0]
+  if (hasActive && lighting > 0.25) {
+    let cycle = Math.sin(time * 1.5) * 0.5 + 0.5
+    r1 = lerp3(accent, bg, cycle)
+    r2 = lerp3(bg, alt, 1.0 - cycle)
+  } else {
+    r1 = hslToRgb(fract(time * 0.1), 0.95, 0.55)
+    r2 = hslToRgb(fract(time * 0.1 + 0.5), 0.95, 0.55)
+  }
+  let d1 = [1.0, 0.933, 0.867]
+  let d2 = [0.667, 0.933, 1.0]
+  return [lerp3(d1, r1, lighting), lerp3(d2, r2, lighting)]
+}
+
+// Exponential smoothing toward diner↔rink targets — mirrors lights.rs advance_lights.
+export fn advanceLights(L, lighting, zoom, hasActive, c1, c2) {
+  let l = lighting
+  let z = zoom
+  let LIGHT_LERP = 0.05
+  let COLOR_LERP = 0.05
+  let POINT_LERP = 0.03
+
+  L.fillWhite = lerp(L.fillWhite, l * 0.15, LIGHT_LERP)
+  L.fillAmber = lerp(L.fillAmber, l * 0.15, LIGHT_LERP)
+  L.fillPink = lerp(L.fillPink, l * 1.4, LIGHT_LERP)
+  L.fillFront = lerp(L.fillFront, l * 0.30, LIGHT_LERP)
+  L.point = lerp(L.point, 0.5 + l * 5.0, LIGHT_LERP)
+
+  let dHemi = ftt(0.95, 0.0, z)
+  let dDir = ftt(1.5, 0.0, z)
+  let dAmb = ftt(0.0, 1.1, z)
+  let dCam = ftt(0.0, 0.4, z)
+  let rHemi = ftt(0.15, 0.0, z)
+  let rDir = ftt(0.25, 0.0, z)
+  if (hasActive) {
+    rHemi = ftt(0.05, 0.0, z)
+    rDir = ftt(0.05, 0.0, z)
+  }
+  L.hemi = lerp(L.hemi, dHemi * (1.0 - l) + rHemi * l, LIGHT_LERP)
+  L.dir = lerp(L.dir, dDir * (1.0 - l) + rDir * l, LIGHT_LERP)
+  L.ambient = lerp(L.ambient, dAmb * (1.0 - l), LIGHT_LERP)
+  L.cam = lerp(L.cam, dCam * (1.0 - l), LIGHT_LERP)
+
+  L.ambColor = lerp3(L.ambColor, AMBIENT_WARM, COLOR_LERP)
+  L.camColor = lerp3(L.camColor, CAM_LIGHT_WARM, COLOR_LERP)
+  L.point1 = lerp3(L.point1, c1, POINT_LERP)
+  L.point2 = lerp3(L.point2, c2, POINT_LERP)
+}
+
+// compute_trackers — mirrors renderer.rs compute_trackers exactly.
+// Returns flat [x,y,z,intensity] × 4 (16 floats). mask = 1.0 if there's an active slot.
+// activeTheta is the world angle of the active card (drum angle + card column theta).
+export fn computeTrackers(time, radius, heightTotal, activeTheta, hasMask) {
+  let trackerY = heightTotal * 0.5 - 0.67
+  let trackerR = radius + 0.2
+  let out = []
+  let i = 0
+  while (i < 4) {
+    let dir = 1.0
+    if ((i % 2) !== 0) { dir = 0.0 - 1.0 }
+    let offset = Math.floor(i / 2) / 2.0
+    let progress = (time * 0.4 + offset) % 1.0
+    let ang = activeTheta + dir * PI * (1.0 - progress)
+    let pulse = Math.sin(progress * PI)
+    let intensity = 0.0
+    if (hasMask) { intensity = 8.0 + pulse * 16.0 }
+    out.push(Math.sin(ang) * trackerR)
+    out.push(trackerY)
+    out.push(Math.cos(ang) * trackerR)
+    out.push(intensity)
+    i = i + 1
+  }
+  return out
+}
+
+// Pack CardUniforms as u32[20]: 4×vec4<u32> queued bitmask (indices 0-15) + slot_count + 3 pad.
+// WGSL uniform array<vec4<u32>,4> = 64B; matches the 4×u32-per-element alignment of WGSL.
+// queued_slots is an array of slot indices that are queued.
+export fn packCardUniforms(queued_slots, slot_count) {
+  let words = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]  // 16 u32 bitmask
+  let k = 0
+  while (k < queued_slots.length) {
+    let idx = queued_slots[k]
+    let word = Math.floor(idx / 32)
+    let bit = idx % 32
+    if (word < 16) {
+      words[word] = words[word] | (1 << bit)
+    }
+    k = k + 1
+  }
+  // 20 u32 = [words[0..15], slot_count, pad, pad, pad]
+  let d = [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+           words[8], words[9], words[10], words[11], words[12], words[13], words[14], words[15],
+           slot_count, 0, 0, 0]
+  return d
+}
+
+fn push3w(d, v, w) { d.push(v[0]); d.push(v[1]); d.push(v[2]); d.push(w) }
+
+// Pack CardUniforms directly from a precomputed 16-word bitmask (the engine maintains
+// `queuedWords`). Avoids rebuilding the bitmask from a slot list each frame.
+export fn packCardWords(words, slot_count) {
+  return [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+          words[8], words[9], words[10], words[11], words[12], words[13], words[14], words[15],
+          slot_count, 0, 0, 0]
+}
+
+// Pack the 96-float SceneUniforms in the exact order of the Rust struct (renderer.rs).
+// trackers = flat [x,y,z,intensity] × 4; trackerMask = 0/1; activeSlot = -1 if none.
+export fn packScene(cam, camPos, projF, L, lighting, time, scene, angle, nc, trackers, trackerMask, activeSlot, activeTheta, showCats, accent, bg, alt, localLed1, localLed2) {
+  let neonEmissive = 1.0 + lighting * 3.5
+  let d = []
+  // --- 25 scalars + 3 pad ---
+  d.push(angle)
+  d.push(cam.aspect)
+  d.push(projF)
+  d.push(activeSlot)         // -1 if none, else slot index → drives active-card glow + pulse
+  d.push(lighting)
+  d.push(time)
+  d.push(L.point)            // neon_intensity
+  d.push(showCats)           // show_categories (0 / 1)
+  d.push(cam.zoomDisplay)
+  d.push(neonEmissive)
+  d.push(scene.floorY)
+  d.push(0.1)                // depth_near
+  d.push(250.0)              // depth_far
+  d.push(scene.radius)
+  d.push(activeTheta)        // active card world angle (for trackers / pulse)
+  d.push(trackerMask)
+  d.push(cam.cameraAz)
+  d.push(L.hemi); d.push(L.dir); d.push(L.ambient); d.push(L.cam)
+  d.push(L.fillWhite); d.push(L.fillAmber); d.push(L.fillPink); d.push(L.fillFront)
+  d.push(0.0); d.push(0.0); d.push(0.0)   // _pad_cam[3]
+  // --- 17 vec4 ---
+  push3w(d, camPos, 0.0)     // cam_pos
+  push3w(d, L.ambColor, 1.0)
+  push3w(d, L.camColor, 1.0)
+  push3w(d, L.point1, 1.0)
+  push3w(d, L.point2, 1.0)
+  push3w(d, nc[0], 1.0)      // neon_color1
+  push3w(d, nc[1], 1.0)      // neon_color2
+  d.push(localLed1[0]); d.push(localLed1[1]); d.push(localLed1[2]); d.push(localLed1[3])
+  d.push(localLed2[0]); d.push(localLed2[1]); d.push(localLed2[2]); d.push(localLed2[3])
+  push3w(d, L.led, 1.0)      // led_color
+  push3w(d, accent, 1.0)     // active_accent
+  push3w(d, bg, 1.0)         // active_bg
+  push3w(d, alt, 1.0)        // active_alt
+  d.push(trackers[0]);  d.push(trackers[1]);  d.push(trackers[2]);  d.push(trackers[3])
+  d.push(trackers[4]);  d.push(trackers[5]);  d.push(trackers[6]);  d.push(trackers[7])
+  d.push(trackers[8]);  d.push(trackers[9]);  d.push(trackers[10]); d.push(trackers[11])
+  d.push(trackers[12]); d.push(trackers[13]); d.push(trackers[14]); d.push(trackers[15])
+  return d
+}

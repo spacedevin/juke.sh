@@ -1,0 +1,448 @@
+// juke.sh WebGPU drum engine — entry point (runs on the gpu-featured tish wasm VM).
+// Mirrors the Metal renderer (tish-juke-scene/src/renderer.rs draw()) pass-by-pass.
+// Phase 5: interaction — tap→play, long-press→queue, vertical-drag lighting, spin,
+//          tracker LEDs orbit active card, LED local lights, drum snap/angle.
+
+import { createGpu } from "./engine/gpu.tish"
+import { buildDrumBatches, buildCardMesh, buildFloorMesh, buildTrackerMesh, buildCategoryMesh } from "./engine/scene_build.tish"
+import { createCamera, camUpdate, camPosition, camProjF } from "./engine/camera.tish"
+import { createLights, advanceLights, computeNeonColors, packScene, packCardWords, computeTrackers } from "./engine/lights.tish"
+import { pickCardAtNDC, snapTargetAngle } from "./engine/hit_test.tish"
+
+let gpu = createGpu(host)
+let shaders = js_get(host, "shaders")
+let input = js_get(host, "input")
+let mode = js_get(host, "mode")
+let canvas = js_get(host, "canvas")
+
+let jscene = js_get(host, "scene")
+let scene = {
+  cols: js_get(jscene, "cols"),
+  rows: js_get(jscene, "rows"),
+  radius: js_get(jscene, "radius"),
+  heightTotal: js_get(jscene, "heightTotal"),
+  halfH: js_get(jscene, "halfH"),
+  floorY: js_get(jscene, "floorY")
+}
+
+let VS = gpu.STAGE.VERTEX | gpu.STAGE.FRAGMENT
+
+// Bind group layouts.
+let sceneBGL = gpu.createBindGroupLayout([
+  { binding: 0, visibility: VS, buffer: { type: "uniform" } }
+])
+let cardBGL = gpu.createBindGroupLayout([
+  { binding: 0, visibility: VS, buffer: { type: "uniform" } },
+  { binding: 1, visibility: gpu.STAGE.FRAGMENT, sampler: {} },
+  { binding: 2, visibility: gpu.STAGE.FRAGMENT, texture: {} },
+  { binding: 3, visibility: gpu.STAGE.FRAGMENT, buffer: { type: "uniform" } }
+])
+// Category labels: scene + sampler + cat-atlas texture (no CardUniforms).
+let catBGL = gpu.createBindGroupLayout([
+  { binding: 0, visibility: VS, buffer: { type: "uniform" } },
+  { binding: 1, visibility: gpu.STAGE.FRAGMENT, sampler: {} },
+  { binding: 2, visibility: gpu.STAGE.FRAGMENT, texture: {} }
+])
+let solidLayout = gpu.createPipelineLayout([sceneBGL])
+let cardLayout = gpu.createPipelineLayout([cardBGL])
+let catLayout = gpu.createPipelineLayout([catBGL])
+
+let common = js_get(shaders, "sceneCommon")
+
+// Build all pipelines (same as Phase 4).
+let solidMod = gpu.shaderModule(common + "\n" + js_get(shaders, "solid"))
+let solidPipe = gpu.renderPipeline({
+  layout: solidLayout,
+  vertex: { module: solidMod, entryPoint: "vs_main",
+    buffers: [{ arrayStride: 44, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32x3" },
+      { shaderLocation: 2, offset: 24, format: "float32" },
+      { shaderLocation: 3, offset: 28, format: "float32x3" },
+      { shaderLocation: 4, offset: 40, format: "float32" }
+    ]}]
+  },
+  fragment: { module: solidMod, entryPoint: "fs_main", targets: [{ format: gpu.format }] },
+  primitive: { topology: "triangle-list", cullMode: "none" },
+  depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" }
+})
+
+let cardMod = gpu.shaderModule(common + "\n" + js_get(shaders, "card"))
+let cardPipe = gpu.renderPipeline({
+  layout: cardLayout,
+  vertex: { module: cardMod, entryPoint: "vs_main",
+    buffers: [{ arrayStride: 48, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32x2" },
+      { shaderLocation: 2, offset: 20, format: "float32" },
+      { shaderLocation: 3, offset: 24, format: "float32x2" },
+      { shaderLocation: 4, offset: 32, format: "float32" },
+      { shaderLocation: 5, offset: 36, format: "float32x3" }
+    ]}]
+  },
+  fragment: { module: cardMod, entryPoint: "fs_main", targets: [{
+    format: gpu.format,
+    blend: { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } }
+  }]},
+  primitive: { topology: "triangle-list", cullMode: "none" },
+  depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less" }
+})
+
+// Category pipeline — same vertex layout as cards (stride 48), alpha-blend, depth-read-only.
+let catMod = gpu.shaderModule(common + "\n" + js_get(shaders, "category"))
+let catPipe = gpu.renderPipeline({
+  layout: catLayout,
+  vertex: { module: catMod, entryPoint: "vs_main",
+    buffers: [{ arrayStride: 48, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32x2" },
+      { shaderLocation: 2, offset: 20, format: "float32" },
+      { shaderLocation: 3, offset: 24, format: "float32x2" },
+      { shaderLocation: 4, offset: 32, format: "float32" },
+      { shaderLocation: 5, offset: 36, format: "float32x3" }
+    ]}]
+  },
+  fragment: { module: catMod, entryPoint: "fs_main", targets: [{
+    format: gpu.format,
+    blend: { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } }
+  }]},
+  primitive: { topology: "triangle-list", cullMode: "none" },
+  depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less" }
+})
+
+let floorMod = gpu.shaderModule(common + "\n" + js_get(shaders, "floor"))
+let floorPipe = gpu.renderPipeline({
+  layout: solidLayout,
+  vertex: { module: floorMod, entryPoint: "vs_main",
+    buffers: [{ arrayStride: 20, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32x2" }
+    ]}]
+  },
+  fragment: { module: floorMod, entryPoint: "fs_main", targets: [{ format: gpu.format }] },
+  primitive: { topology: "triangle-list", cullMode: "none" },
+  depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" }
+})
+
+let trackerMod = gpu.shaderModule(common + "\n" + js_get(shaders, "tracker"))
+let trackerPipe = gpu.renderPipeline({
+  layout: solidLayout,
+  vertex: { module: trackerMod, entryPoint: "vs_main",
+    buffers: [{ arrayStride: 16, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32" }
+    ]}]
+  },
+  fragment: { module: trackerMod, entryPoint: "fs_main", targets: [{
+    format: gpu.format,
+    blend: { color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+              alpha: { srcFactor: "one", dstFactor: "one", operation: "add" } }
+  }]},
+  primitive: { topology: "triangle-list", cullMode: "none" },
+  depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less" }
+})
+
+let glassMod = gpu.shaderModule(common + "\n" + js_get(shaders, "glass"))
+let glassPipe = gpu.renderPipeline({
+  layout: solidLayout,
+  vertex: { module: glassMod, entryPoint: "vs_main",
+    buffers: [{ arrayStride: 44, attributes: [
+      { shaderLocation: 0, offset: 0, format: "float32x3" },
+      { shaderLocation: 1, offset: 12, format: "float32x3" },
+      { shaderLocation: 2, offset: 24, format: "float32" },
+      { shaderLocation: 3, offset: 28, format: "float32x3" },
+      { shaderLocation: 4, offset: 40, format: "float32" }
+    ]}]
+  },
+  fragment: { module: glassMod, entryPoint: "fs_main", targets: [{
+    format: gpu.format,
+    blend: { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } }
+  }]},
+  primitive: { topology: "triangle-list", cullMode: "none" },
+  depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less" }
+})
+
+let sceneBuf = gpu.createUniform(384)
+let cardBuf = gpu.createUniform(80)
+let sceneBG = gpu.createBindGroup(sceneBGL, [{ binding: 0, resource: { buffer: sceneBuf } }])
+
+// Build static meshes.
+let drumBatches = buildDrumBatches(gpu, scene.radius, scene.halfH, scene.cols, scene.rows)
+let floorMesh = buildFloorMesh(gpu, scene.floorY)
+let cam = createCamera(scene.radius, scene.heightTotal)
+let lights = createLights()
+
+// Atlas + card mesh.
+let atlasMeta = js_get(host, "atlasMeta")
+let atlasW = js_get(atlasMeta, "w")
+let atlasH = js_get(atlasMeta, "h")
+let atlasTex = gpu.createTexture(atlasW, atlasH, "rgba8unorm", gpu.TEXTURE.BINDING | gpu.TEXTURE.COPY_DST)
+gpu.writeTexture(atlasTex, js_get(host, "atlasPixels"), atlasW * 4, atlasW, atlasH)
+let atlasView = gpu.textureView(atlasTex)
+let atlasSampler = gpu.createSampler({ magFilter: "linear", minFilter: "linear",
+  addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
+
+let cardMesh = buildCardMesh(gpu, scene.cols, scene.rows, scene.radius)
+let cardSlotCount = scene.cols * scene.rows
+if (cardMesh !== null) { cardSlotCount = cardMesh.slotCount }
+
+let cardBGForDraw = null
+if (cardMesh !== null) {
+  cardBGForDraw = gpu.createBindGroup(cardBGL, [
+    { binding: 0, resource: { buffer: sceneBuf } },
+    { binding: 1, resource: atlasSampler },
+    { binding: 2, resource: atlasView },
+    { binding: 3, resource: { buffer: cardBuf } }
+  ])
+}
+
+// Category atlas + mesh + bind group.
+let catMeta = js_get(host, "catMeta")
+let catN = js_get(host, "catN")
+let catMesh = null
+let catBGForDraw = null
+if (catMeta !== null && catN !== null) {
+  let catW = js_get(catMeta, "w")
+  let catH = js_get(catMeta, "h")
+  let catTex = gpu.createTexture(catW, catH, "rgba8unorm", gpu.TEXTURE.BINDING | gpu.TEXTURE.COPY_DST)
+  gpu.writeTexture(catTex, js_get(host, "catPixels"), catW * 4, catW, catH)
+  let catView = gpu.textureView(catTex)
+  catMesh = buildCategoryMesh(gpu, scene.cols, scene.rows, scene.radius, catN)
+  if (catMesh !== null) {
+    catBGForDraw = gpu.createBindGroup(catBGL, [
+      { binding: 0, resource: { buffer: sceneBuf } },
+      { binding: 1, resource: atlasSampler },
+      { binding: 2, resource: catView }
+    ])
+  }
+}
+
+// Interaction state.
+let activeSlot = null
+let activeTheta = 0.0
+let drumAngle = 0.0
+let snapAngle = null             // target angle for snap animation (null = no snap)
+let lighting = js_get(mode, "lighting")
+let queuedWords = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]  // 16 u32 queued bitmask
+let localLedInt = 0.0            // active-card LED brightness, ramps 0→5 (three-scene.js)
+
+fn setQueued(slotIdx) {
+  let word = Math.floor(slotIdx / 32)
+  let bit = slotIdx % 32
+  if (word < 16) {
+    queuedWords[word] = queuedWords[word] | (1 << bit)
+  }
+}
+
+fn clampL(x, lo, hi) { if (x < lo) { return lo } if (x > hi) { return hi } return x }
+
+let CLEAR = { r: 0.039, g: 0.02, b: 0.031, a: 1.0 }
+let depthTex = null
+let depthView = null
+let depthW = 0
+let depthH = 0
+
+fn ensureDepth(w, h) {
+  if (depthTex === null || w !== depthW || h !== depthH) {
+    depthTex = gpu.createTexture(w, h, "depth32float", gpu.TEXTURE.RENDER)
+    depthView = gpu.textureView(depthTex)
+    depthW = w
+    depthH = h
+  }
+}
+
+fn frame(ts) {
+  // Stop the loop when the SPA calls dispose() (sets env.disposed = true).
+  if (js_get(host, "disposed") === true) { return }
+  let w = js_get(canvas, "width")
+  let h = js_get(canvas, "height")
+  if (w < 1) { w = 1 }
+  if (h < 1) { h = 1 }
+  ensureDepth(w, h)
+
+  let aspect = w / h
+  camUpdate(cam, input, aspect)
+
+  // Spin auto-orbit.
+  let spin = js_get(mode, "spin")
+  if (spin !== 0.0 && scene.cols > 0) {
+    let PI = 3.141592653589793
+    cam.cameraAz = cam.cameraAz + spin * (2.0 * PI / scene.cols) * (1.0 / 60.0)
+  }
+
+  // Snap drum angle toward target.
+  if (snapAngle !== null) {
+    drumAngle = drumAngle + (snapAngle - drumAngle) * 0.15
+    if ((drumAngle - snapAngle) < 0.001 && (snapAngle - drumAngle) < 0.001) {
+      drumAngle = snapAngle
+      snapAngle = null
+    }
+  }
+
+  // Vertical drag → lighting blend. Write directly to mode.lighting so the SPA's
+  // preferences picker sees the new value, and so it survives the mode read below.
+  let ly = js_get(input, "lightingDy")
+  if (ly !== 0.0 && ly !== null) {
+    let curL = js_get(mode, "lighting")
+    if (curL === null) { curL = 0.5 }
+    let newL = clampL(curL - ly * 0.003, 0.0, 1.0)
+    js_set(mode, "lighting", newL)
+    js_set(input, "lightingDy", 0.0)
+  }
+
+  // Tap → pick card → play.
+  let tapReady = js_get(input, "tapReady")
+  if (tapReady === true) {
+    js_set(input, "tapReady", false)
+    let nx = js_get(input, "tapNx")
+    let ny = js_get(input, "tapNy")
+    let camPos = camPosition(cam)
+    let projF = camProjF(cam)
+    let picked = pickCardAtNDC(nx, ny, w, h, camPos, projF, aspect, drumAngle,
+                               scene.cols, scene.rows, scene.radius)
+    if (picked !== null) {
+      activeSlot = picked.slotIndex
+      activeTheta = picked.theta
+      snapAngle = snapTargetAngle(drumAngle, cam.cameraAz, picked.theta)
+      js_call(host, "playTrack", [picked.slotIndex])
+    }
+  }
+
+  // Long-press → queue.
+  let longReady = js_get(input, "longPressReady")
+  if (longReady === true) {
+    js_set(input, "longPressReady", false)
+    let nx = js_get(input, "longNx")
+    let ny = js_get(input, "longNy")
+    let camPos = camPosition(cam)
+    let projF = camProjF(cam)
+    let picked = pickCardAtNDC(nx, ny, w, h, camPos, projF, aspect, drumAngle,
+                               scene.cols, scene.rows, scene.radius)
+    if (picked !== null) {
+      setQueued(picked.slotIndex)
+      js_call(host, "queueTrack", [picked.slotIndex])
+    }
+  }
+
+  // Lighting from mode (SPA-driven, if present).
+  let modeLighting = js_get(mode, "lighting")
+  if (modeLighting !== null && modeLighting !== lighting) {
+    lighting = modeLighting
+  }
+
+  let tsec = ts / 1000.0
+  let hasActive = activeSlot !== null
+  let nc = computeNeonColors(tsec, lighting, hasActive, [0.0, 0.95, 1.0], [0.1, 0.1, 0.15], [1.0, 0.4, 0.8])
+  advanceLights(lights, lighting, cam.zoomDisplay, hasActive, nc[0], nc[1])
+
+  let trackerMask = 0.0
+  if (hasActive) { trackerMask = 1.0 }
+  let trackers = computeTrackers(tsec, scene.radius, scene.heightTotal, activeTheta + drumAngle, hasActive)
+
+  let camPos = camPosition(cam)
+  let projF = camProjF(cam)
+  let activeSlotVal = 0.0 - 1.0
+  if (activeSlot !== null) { activeSlotVal = activeSlot }
+  let showCats = 0.0
+  if (js_get(mode, "showCategories") !== false) { showCats = 1.0 }
+
+  // Active-card local LEDs — two warm point lights at the top/bottom edges of the playing
+  // card, intensity ramping to 5 (three-scene.js localLed1/2 + ledMoveTo).
+  let led1 = [0.0, 0.0, 0.0, 0.0]
+  let led2 = [0.0, 0.0, 0.0, 0.0]
+  if (activeSlot !== null) {
+    localLedInt = localLedInt + (5.0 - localLedInt) * 0.1
+    let cols = scene.cols
+    let rr = Math.floor(activeSlot / cols)
+    let startY = (scene.rows * 1.4) / 2.0 - 1.4 / 2.0
+    let baseY = startY - rr * 1.4
+    let ledTheta = activeTheta + drumAngle
+    let lx = Math.sin(ledTheta) * (scene.radius + 0.14)
+    let lz = Math.cos(ledTheta) * (scene.radius + 0.14)
+    led1 = [lx, baseY + 1.25 / 2.0 - 0.02, lz, localLedInt]
+    led2 = [lx, baseY - 1.25 / 2.0 + 0.02, lz, localLedInt]
+  } else {
+    localLedInt = localLedInt * 0.9
+  }
+
+  let sceneData = packScene(cam, camPos, projF, lights, lighting, tsec, scene, drumAngle, nc,
+    trackers, trackerMask, activeSlotVal, activeTheta + drumAngle, showCats,
+    [0.0, 0.95, 1.0], [0.1, 0.1, 0.15], [1.0, 0.4, 0.8], led1, led2)
+  gpu.writeBufferF32(sceneBuf, 0, sceneData)
+  let cardData = packCardWords(queuedWords, cardSlotCount)
+  gpu.writeBuffer(cardBuf, 0, js_call(host, "makeU32", [cardData]))
+
+  let enc = gpu.encoder()
+  let pass = gpu.beginColorDepthPass(enc, gpu.currentView(), depthView, CLEAR)
+
+  // 1. Solid drum (non-glass, opaque).
+  gpu.setPipeline(pass, solidPipe)
+  gpu.setBindGroup(pass, 0, sceneBG)
+  let i = 0
+  while (i < drumBatches.length) {
+    let b = drumBatches[i]
+    if (!b.glass && b.indexCount > 0) {
+      gpu.setVertexBuffer(pass, 0, b.vbuf)
+      gpu.setIndexBuffer(pass, b.ibuf, "uint16")
+      gpu.drawIndexed(pass, b.indexCount)
+    }
+    i = i + 1
+  }
+
+  // 2. Cards (alpha-blend, depth-read-only).
+  if (cardMesh !== null && cardBGForDraw !== null) {
+    gpu.setPipeline(pass, cardPipe)
+    gpu.setBindGroup(pass, 0, cardBGForDraw)
+    gpu.setVertexBuffer(pass, 0, cardMesh.vbuf)
+    gpu.setIndexBuffer(pass, cardMesh.ibuf, "uint16")
+    gpu.drawIndexed(pass, cardMesh.indexCount)
+  }
+
+  // 2b. Category labels (alpha-blend) — bottom rim, toggled by showCategories.
+  if (catMesh !== null && catBGForDraw !== null && showCats > 0.5) {
+    gpu.setPipeline(pass, catPipe)
+    gpu.setBindGroup(pass, 0, catBGForDraw)
+    gpu.setVertexBuffer(pass, 0, catMesh.vbuf)
+    gpu.setIndexBuffer(pass, catMesh.ibuf, "uint16")
+    gpu.drawIndexed(pass, catMesh.indexCount)
+  }
+
+  // 3. Floor (opaque, LessEqual depth).
+  gpu.setPipeline(pass, floorPipe)
+  gpu.setBindGroup(pass, 0, sceneBG)
+  gpu.setVertexBuffer(pass, 0, floorMesh.vbuf)
+  gpu.setIndexBuffer(pass, floorMesh.ibuf, "uint16")
+  gpu.drawIndexed(pass, floorMesh.indexCount)
+
+  // 4. Trackers (additive, built per-frame — only if there's an active card).
+  if (trackerMask > 0.5) {
+    let tMesh = buildTrackerMesh(gpu, trackers)
+    if (tMesh !== null) {
+      gpu.setPipeline(pass, trackerPipe)
+      gpu.setBindGroup(pass, 0, sceneBG)
+      gpu.setVertexBuffer(pass, 0, tMesh.vbuf)
+      gpu.setIndexBuffer(pass, tMesh.ibuf, "uint16")
+      gpu.drawIndexed(pass, tMesh.indexCount)
+    }
+  }
+
+  // 5. Glass shell (alpha-blend, hidden when zoomed tight).
+  if (cam.zoomDisplay < 0.55) {
+    let glassBatch = drumBatches[4]
+    if (glassBatch !== null && glassBatch.indexCount > 0) {
+      gpu.setPipeline(pass, glassPipe)
+      gpu.setBindGroup(pass, 0, sceneBG)
+      gpu.setVertexBuffer(pass, 0, glassBatch.vbuf)
+      gpu.setIndexBuffer(pass, glassBatch.ibuf, "uint16")
+      gpu.drawIndexed(pass, glassBatch.indexCount)
+    }
+  }
+
+  gpu.endPass(pass)
+  gpu.submit(enc)
+  request_animation_frame(frame)
+}
+request_animation_frame(frame)

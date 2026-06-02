@@ -1,0 +1,105 @@
+// camera.tish — orbit camera + projection params. Port of tish-juke-scene/src/camera.rs
+// (CameraParams). Plain-data object + standalone functions (the reference's math.tish
+// style) — avoids arrow-method closures, which don't capture module-level constants.
+
+let PI = 3.141592653589793
+let TIGHT_FOV_NORMAL = 12.0
+let TIGHT_FOV_FLAT = 2.0
+let FIT_FOV = 45.0
+let MIN_CAM_BEYOND_RADIUS = 3.5
+let ZOOM_DISPLAY_LERP = 0.12
+
+fn clampf(x, lo, hi) {
+  if (x < lo) { return lo }
+  if (x > hi) { return hi }
+  return x
+}
+
+export fn createCamera(radius, heightTotal) {
+  return {
+    zoom: 0.0,
+    zoomDisplay: 0.0,
+    zoomTight: 0.95,
+    zoomFlat: 0.0,
+    cameraAz: 0.0,
+    aspect: 1.0,
+    radius: radius,
+    heightTotal: heightTotal,
+    dragVelocity: 0.0
+  }
+}
+
+export fn camTargetFovDeg(cam) {
+  let z = clampf(cam.zoomDisplay, 0.0, 1.0)
+  let tightFov = TIGHT_FOV_NORMAL + (TIGHT_FOV_FLAT - TIGHT_FOV_NORMAL) * clampf(cam.zoomFlat, 0.0, 1.0)
+  return FIT_FOV + (tightFov - FIT_FOV) * z
+}
+
+export fn camProjF(cam) {
+  let halfRad = (camTargetFovDeg(cam) * PI / 180.0) * 0.5
+  return 1.0 / Math.tan(halfRad)
+}
+
+export fn camOrbitHoriz(cam) {
+  let z = clampf(cam.zoomDisplay, 0.0, 1.0)
+  let tanHalf = Math.tan((camTargetFovDeg(cam) * PI / 180.0) * 0.5)
+  if (tanHalf < 0.0001) { tanHalf = 0.0001 }
+  let hDist = (cam.heightTotal + 1.0) / (2.0 * tanHalf)
+  let asp = cam.aspect
+  if (asp < 0.1) { asp = 0.1 }
+  let wDist = (cam.radius * 2.0 + 4.0) / (2.0 * tanHalf * asp)
+  let fitDist = hDist
+  if (wDist > fitDist) { fitDist = wDist }
+  let tightDist = hDist * clampf(cam.zoomTight, 0.5, 1.5)
+  let targetDist = fitDist + (tightDist - fitDist) * z
+  let d = cam.radius + targetDist
+  // Small pullback at fit-zoom so a little floor shows around the base. Keep it modest so
+  // the drum still fills most of the frame like three-scene.js (not shrunken in the middle).
+  d = d * (1.0 + 0.12 * (1.0 - z))
+  let minD = cam.radius + MIN_CAM_BEYOND_RADIUS
+  if (d < minD) { d = minD }
+  return d
+}
+
+export fn camPosition(cam) {
+  let horiz = camOrbitHoriz(cam)
+  // Elevate the camera so we look DOWN at the drum and the checkerboard floor is visible,
+  // matching three-scene.js camera.position.set(0, 5, 60). Flatten toward eye-level as we
+  // zoom in tight (zoom→1) so cards fill the frame head-on. Scales with orbit distance so
+  // the downward tilt is consistent across deck sizes.
+  // Near-level view (three-scene.js camera y≈5, BELOW the top rim at HEIGHT_TOTAL/2≈6.9 —
+  // you look at the cards roughly head-on, NOT down into the drum). Fixed to ~0.55×halfH so
+  // it stays below the rim regardless of orbit distance. Flatten to 0 when zoomed in tight.
+  let z = clampf(cam.zoomDisplay, 0.0, 1.0)
+  let height = (cam.heightTotal * 0.5) * 0.55 * (1.0 - z)
+  return [Math.sin(cam.cameraAz) * horiz, height, Math.cos(cam.cameraAz) * horiz]
+}
+
+// Read DOM input (pointer drag → azimuth + lighting, wheel → zoom) and advance smoothed zoom.
+// Returns { lightingDelta } for main to apply.
+export fn camUpdate(cam, input, aspect) {
+  cam.aspect = aspect
+  let dx = js_get(input, "lookDx")
+  if (dx > 0.0 || dx < 0.0) {
+    // mirror drag_azimuth_delta: delta ≈ -(dx/vh) * (2 * camDist * tanHalf) / radius
+    let delta = 0.0 - dx * 0.005
+    cam.cameraAz = cam.cameraAz + delta
+    cam.dragVelocity = delta * 60.0    // ~ radians/sec
+    js_set(input, "lookDx", 0.0)
+  }
+  let wheel = js_get(input, "wheel")
+  if (wheel > 0.0 || wheel < 0.0) {
+    cam.zoom = clampf(cam.zoom + wheel * 0.0008, 0.0, 1.0)
+    js_set(input, "wheel", 0.0)
+  }
+  cam.zoomDisplay = cam.zoomDisplay + (cam.zoom - cam.zoomDisplay) * ZOOM_DISPLAY_LERP
+  // Drag momentum: coast after pointer release.
+  let dragging = js_get(input, "dragging")
+  if (!dragging && (cam.dragVelocity > 0.0001 || cam.dragVelocity < (0.0-0.0001))) {
+    cam.cameraAz = cam.cameraAz + cam.dragVelocity / 60.0
+    cam.dragVelocity = cam.dragVelocity * 0.88   // exponential decay ~= three-scene MOMENTUM_FRICTION
+  } else if (!dragging) {
+    cam.dragVelocity = 0.0
+  }
+  if (dragging) { cam.dragVelocity = 0.0 }
+}
