@@ -1,0 +1,56 @@
+// Tone.js selection chime + pink-noise hum for card taps.
+// Tone is accessed as a global from window/globalThis.
+
+export fn createToneAudio(mode) {
+  let audioInitialized = false
+  let beepSynth = null
+  let humSynth = null
+  let humFilter = null
+
+  async fn initAudio() {
+    if (audioInitialized) { return }
+    await Tone.start()
+    beepSynth = new Tone.PolySynth(Tone.Synth, {
+      oscillator: { type: "triangle" },
+      envelope: { attack: 0.02, decay: 0.2, sustain: 0.2, release: 1 }
+    }).toDestination()
+    beepSynth.volume.value = 0 - 10
+    humSynth = new Tone.Noise("pink")
+    humFilter = new Tone.Filter(150, "lowpass").toDestination()
+    humSynth.connect(humFilter)
+    humSynth.volume.value = 0 - 25
+    audioInitialized = true
+  }
+
+  fn disposeAudio() {
+    if (!audioInitialized) { return }
+    try { humSynth.stop() } catch (e0) {}
+    try { humSynth.dispose() } catch (e1) {}
+    try { humFilter.dispose() } catch (e2) {}
+    try { beepSynth.dispose() } catch (e3) {}
+    audioInitialized = false
+  }
+
+  async fn playSelectionSound() {
+    if (!mode.audioEnabled) { return }
+    await initAudio()
+    if (!audioInitialized) { return }
+    beepSynth.triggerAttackRelease(["C4", "E4", "G4"], "8n")
+    if (humSynth.state !== "started") { humSynth.start() }
+  }
+
+  fn bindAudioMode() {
+    mode.setAudioEnabled = (enabled) => {
+      if (!enabled && audioInitialized && humSynth.state === "started") {
+        try { humSynth.stop() } catch (e4) {}
+      }
+    }
+  }
+
+  return {
+    initAudio: initAudio,
+    disposeAudio: disposeAudio,
+    playSelectionSound: playSelectionSound,
+    bindAudioMode: bindAudioMode
+  }
+}

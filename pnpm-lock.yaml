@@ -1,0 +1,24 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    devDependencies:
+      '@tishlang/tish':
+        specifier: ^1.12.0
+        version: 1.13.2
+
+packages:
+
+  '@tishlang/tish@1.13.2':
+    resolution: {integrity: sha512-e6FJKgTjQkcneU+mx/3ZhqhjMy6jze6rVRCTBBNVkFLLBtTEPutlI2+Hj/w6Y+zD/jLgQOHYZ0cIOa33N1DUgQ==}
+    engines: {node: '>=22'}
+    hasBin: true
+
+snapshots:
+
+  '@tishlang/tish@1.13.2': {}

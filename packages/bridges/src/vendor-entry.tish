@@ -1,0 +1,3 @@
+import { createJukeboxScene } from "./three-scene.tish"
+
+window.__jukeBridge = { createJukeboxScene: createJukeboxScene }

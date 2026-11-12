@@ -1,0 +1,17 @@
+globalThis.require = (name) => {
+  if (name === "@spacedevin/juke-cards") { return jukeCards }
+  let err = new Error("Dynamic require of \"" + name + "\" is not supported")
+  throw err
+}
+
+fn loadScript(src, cb) {
+  let s = document.createElement("script")
+  s.src = src
+  s.type = "module"
+  s.onload = cb
+  document.head.appendChild(s)
+}
+
+loadScript("/dist/vendor.js", () => {
+  loadScript("/dist/jukebox.js", () => {})
+})

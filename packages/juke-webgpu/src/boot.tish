@@ -1,0 +1,307 @@
+fn fail(msg) {
+  let el = document.getElementById("err")
+  if (el) {
+    el.style.display = "block"
+    el.textContent = String(msg)
+  }
+  console.error(msg)
+}
+
+fn sizeCanvas(canvas) {
+  let dpr = Math.min(window.devicePixelRatio || 1, 2)
+  let cssW = canvas.clientWidth || window.innerWidth || 1280
+  let cssH = canvas.clientHeight || window.innerHeight || 720
+  let w = Math.max(1, Math.floor(cssW * dpr))
+  let h = Math.max(1, Math.floor(cssH * dpr))
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w
+    canvas.height = h
+  }
+}
+
+async fn main() {
+  let canvas = document.getElementById("gpu")
+  sizeCanvas(canvas)
+  new ResizeObserver(() => sizeCanvas(canvas)).observe(canvas)
+  window.addEventListener("resize", () => sizeCanvas(canvas))
+
+  let input = {
+    dragging: false,
+    lookDx: 0,
+    lookDy: 0,
+    lightingDy: 0,
+    wheel: 0,
+    tapNx: 0,
+    tapNy: 0,
+    tapReady: false,
+    longNx: 0,
+    longNy: 0,
+    longPressReady: false
+  }
+  window.__input = input
+  let _dnX = 0
+  let _dnY = 0
+  let _dnT = 0
+  let _moved = false
+  let _dragAxis = "none"
+  let _longTimer = null
+  let DRAG_THRESHOLD = 6
+  let TAP_MAX_MS = 350
+  let LONG_PRESS_MS = 500
+
+  fn cancelLong() {
+    if (_longTimer) {
+      clearTimeout(_longTimer)
+      _longTimer = null
+    }
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    cancelLong()
+    input.dragging = true
+    _moved = false
+    _dragAxis = "none"
+    _dnX = e.clientX
+    _dnY = e.clientY
+    _dnT = performance.now()
+    try {
+      canvas.setPointerCapture(e.pointerId)
+    } catch (err_capture) {}
+    let r = canvas.getBoundingClientRect()
+    let nx = ((e.clientX - r.left) / r.width) * 2 - 1
+    let ny = 1 - ((e.clientY - r.top) / r.height) * 2
+    _longTimer = setTimeout(() => {
+      _longTimer = null
+      if (!_moved) {
+        input.longNx = nx
+        input.longNy = ny
+        input.longPressReady = true
+      }
+    }, LONG_PRESS_MS)
+  })
+
+  addEventListener("pointermove", (e) => {
+    if (!input.dragging) { return }
+    let dx = e.clientX - _dnX
+    let dy = e.clientY - _dnY
+    let dist = Math.hypot(dx, dy)
+    if (dist > DRAG_THRESHOLD) {
+      _moved = true
+      cancelLong()
+    }
+    if (_moved && _dragAxis === "none") {
+      _dragAxis = Math.abs(e.movementX) >= Math.abs(e.movementY) ? "h" : "v"
+    }
+    if (_dragAxis === "h" || _dragAxis === "none") {
+      input.lookDx = input.lookDx + e.movementX
+    }
+    if (_dragAxis === "v" || _dragAxis === "none") {
+      input.lightingDy = input.lightingDy + e.movementY
+    }
+  })
+
+  fn onPointerUp(e) {
+    cancelLong()
+    input.dragging = false
+    if (!_moved && (performance.now() - _dnT) < TAP_MAX_MS) {
+      let r = canvas.getBoundingClientRect()
+      input.tapNx = ((e.clientX - r.left) / r.width) * 2 - 1
+      input.tapNy = 1 - ((e.clientY - r.top) / r.height) * 2
+      input.tapReady = true
+    }
+  }
+
+  addEventListener("pointerup", onPointerUp)
+  addEventListener("pointercancel", (e) => {
+    cancelLong()
+    input.dragging = false
+  })
+
+  canvas.addEventListener("wheel", (e) => {
+    input.wheel = input.wheel + e.deltaY
+    e.preventDefault()
+  }, { passive: false })
+
+  let CARD_W = 3.2
+  let CARD_GAP = 0.3
+  let ROW_SPACING = 1.4
+  let CARD_RADIAL_OFFSET = 0.12
+  let CELL_W = 256
+  let CELL_H = 100
+  let cols = 20
+  let rows = 10
+  let radius = (cols * (CARD_W + CARD_GAP)) / (2 * Math.PI)
+  let heightTotal = rows * ROW_SPACING + 4
+  let scene = {
+    cols: cols,
+    rows: rows,
+    radius: radius,
+    heightTotal: heightTotal,
+    halfH: heightTotal / 2,
+    floorY: 0 - heightTotal / 2 - 3
+  }
+  let mode = {
+    lighting: 0.5,
+    zoom: 0,
+    spin: 0,
+    showCategories: true,
+    zoomTight: 0.95,
+    zoomFlat: 0
+  }
+
+  if (!navigator.gpu) {
+    fail("WebGPU not supported in this browser.")
+    return
+  }
+  let adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" })
+  if (!adapter) {
+    fail("No WebGPU adapter.")
+    return
+  }
+  let device = await adapter.requestDevice()
+  let context = canvas.getContext("webgpu")
+  let format = navigator.gpu.getPreferredCanvasFormat()
+  context.configure({
+    device: device,
+    format: format,
+    alphaMode: "opaque",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
+  })
+
+  window.__gpuError = null
+  device.addEventListener("uncapturederror", (e) => {
+    let msg = e.error && e.error.message ? e.error.message : e.error
+    window.__gpuError = String(msg)
+    console.error("UNCAPTURED", e.error)
+  })
+
+  await tish_vm.init({ module_or_path: wasmUrl })
+  let fetchRes = await fetch(chunkUrl)
+  let chunkBuf = await fetchRes.arrayBuffer()
+  let chunk = new Uint8Array(chunkBuf)
+
+  let atlasW = cols * CELL_W
+  let atlasH = rows * CELL_H
+  let ac = new OffscreenCanvas(atlasW, atlasH)
+  let ctx = ac.getContext("2d")
+  let r = 0
+  while (r < rows) {
+    let c = 0
+    while (c < cols) {
+      let hue = Math.round((c / cols) * 360)
+      let lum = (r % 2 === 0) ? 28 : 20
+      ctx.fillStyle = "hsl(" + hue + ",60%," + lum + "%)"
+      ctx.fillRect(c * CELL_W, r * CELL_H, CELL_W, CELL_H)
+      ctx.strokeStyle = "hsl(" + hue + ",80%,55%)"
+      ctx.lineWidth = 2
+      ctx.strokeRect(c * CELL_W + 2, r * CELL_H + 2, CELL_W - 4, CELL_H - 4)
+      ctx.fillStyle = "hsl(" + hue + ",90%,75%)"
+      ctx.font = "bold " + Math.round(CELL_H * 0.24) + "px ui-monospace, monospace"
+      ctx.fillText("" + c + "·" + r, c * CELL_W + 8, r * CELL_H + CELL_H * 0.38)
+      c = c + 1
+    }
+    r = r + 1
+  }
+  window.__bootStep = 4
+  let imgData = ctx.getImageData(0, 0, atlasW, atlasH)
+  let atlasPixels = new Uint8Array(imgData.data.buffer)
+  let atlasMeta = { w: atlasW, h: atlasH }
+
+  let CATS = ["extended play", "varieties", "your picks", "favorites", "soul", "popular", "hit tunes", "jazz", "country", "rock & roll"]
+  let CAT_W = 256
+  let CAT_H = 64
+  let CAT_N = CATS.length
+  let cc = new OffscreenCanvas(CAT_W, CAT_H * CAT_N)
+  let cctx = cc.getContext("2d")
+  cctx.fillStyle = "#006666"
+  cctx.fillRect(0, 0, CAT_W, CAT_H * CAT_N)
+  cctx.fillStyle = "#ffffff"
+  cctx.font = "bold 28px 'Oswald', sans-serif"
+  cctx.textAlign = "center"
+  cctx.textBaseline = "middle"
+  let cat_i = 0
+  while (cat_i < CAT_N) {
+    cctx.fillText(CATS[cat_i].toUpperCase(), CAT_W / 2, cat_i * CAT_H + CAT_H / 2)
+    cat_i = cat_i + 1
+  }
+  let catImgData = cctx.getImageData(0, 0, CAT_W, CAT_H * CAT_N)
+  let catPixels = new Uint8Array(catImgData.data.buffer)
+
+  let env = {
+    device: device,
+    queue: device.queue,
+    context: context,
+    format: format,
+    canvas: canvas,
+    shaders: shaders,
+    input: input,
+    scene: scene,
+    mode: mode,
+    atlasPixels: atlasPixels,
+    atlasMeta: atlasMeta,
+    catPixels: catPixels,
+    catMeta: { w: CAT_W, h: CAT_H * CAT_N },
+    catN: CAT_N,
+    playTrack: (slotIndex) => console.log("[juke] play slot", slotIndex),
+    queueTrack: (slotIndex) => console.log("[juke] queue slot", slotIndex),
+    zerosF32: (n) => new Float32Array(n),
+    zerosU16: (n) => new Uint16Array(n),
+    makeF32: (a) => Float32Array.from(a),
+    makeU16: (a) => Uint16Array.from(a),
+    makeU32: (a) => Uint32Array.from(a)
+  }
+  window.__env = env
+
+  async fn readPixelFromTex(tex, fx, fy) {
+    let x = Math.min(tex.width - 1, Math.max(0, Math.floor(fx * tex.width)))
+    let y = Math.min(tex.height - 1, Math.max(0, Math.floor(fy * tex.height)))
+    let buf = device.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+    let enc = device.createCommandEncoder()
+    enc.copyTextureToBuffer({ texture: tex, origin: { x: x, y: y, z: 0 } }, { buffer: buf, bytesPerRow: 256 }, { width: 1, height: 1, depthOrArrayLayers: 1 })
+    device.queue.submit([enc.finish()])
+    await buf.mapAsync(GPUMapMode.READ)
+    let sliceBuf = buf.getMappedRange().slice(0, 4)
+    let d = new Uint8Array(sliceBuf)
+    let out = format.startsWith("bgra") ? [d[2], d[1], d[0], d[3]] : [d[0], d[1], d[2], d[3]]
+    buf.unmap()
+    buf.destroy()
+    return out
+  }
+
+  window.__tick = (ts) => tish_vm.tick_once(typeof ts === "number" ? ts : performance.now())
+
+  async fn readPixelHelper(fx, fy) {
+    let res = await readPixelFromTex(context.getCurrentTexture(), fx, fy)
+    return res
+  }
+  window.__readPixel = (fx, fy) => {
+    let px = fx === undefined ? 0.5 : fx
+    let py = fy === undefined ? 0.5 : fy
+    return readPixelHelper(px, py)
+  }
+
+  async fn readPointsHelper(ts, points) {
+    tish_vm.tick_once(ts)
+    let tex = context.getCurrentTexture()
+    let out = []
+    let p_i = 0
+    while (p_i < points.length) {
+      let p = points[p_i]
+      let px = await readPixelFromTex(tex, p[0], p[1])
+      out.push(px)
+      p_i = p_i + 1
+    }
+    return out
+  }
+  window.__readPoints = (ts, points) => {
+    return readPointsHelper(ts, points)
+  }
+
+  try {
+    tish_vm.start(chunk, env)
+  } catch (err_start) {
+    fail("start() threw: " + (err_start && err_start.message ? err_start.message : err_start))
+  }
+}
+
+main()["catch"](fail)

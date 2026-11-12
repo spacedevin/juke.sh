@@ -3,14 +3,22 @@ fn xmur3(str) {
   let i = 0
   while (i < str.length) {
     h = Math.imul(h ^ str.charCodeAt(i), 3432918353)
-    h = (h * 8192) | Math.floor(h / 524288)
+    let shifted = (h >> 19) & 8191
+    h = (h << 13) | shifted
     i = i + 1
   }
   return () => {
-    h = Math.imul(h ^ Math.floor(h / 65536), 2246822507)
-    h = Math.imul(h ^ Math.floor(h / 8192), 3266489909)
-    h = h ^ Math.floor(h / 65536)
-    return h % 4294967296
+    let h_shift16 = (h >> 16) & 65535
+    h = Math.imul(h ^ h_shift16, 2246822507)
+    let h_shift13 = (h >> 13) & 524287
+    h = Math.imul(h ^ h_shift13, 3266489909)
+    let final_shift16 = (h >> 16) & 65535
+    let res = h ^ final_shift16
+    let u = res % 4294967296
+    if (u < 0) {
+      u = u + 4294967296
+    }
+    return u
   }
 }
 

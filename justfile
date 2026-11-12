@@ -23,19 +23,13 @@ build-cards:
 test-cards:
     npm test --workspace=@spacedevin/juke-cards
 
-# --- WebGPU bridge (replaces Three.js vendor bundle) ---
+# --- Three.js WebGPU bridge (scene rendering via three/webgpu) ---
 
 build-webgpu:
-    cd "{{ justfile_directory() }}/packages/juke-webgpu" && \
-    {{ TISH }} build --target bytecode src/main.tish -o gen/chunk.bin && \
-    npm run build:spa
+    npm run build --workspace=@spacedevin/juke-bridges
     mkdir -p "{{ justfile_directory() }}/packages/jukebox/public/dist"
-    cp "{{ justfile_directory() }}/packages/juke-webgpu/dist/vendor.js" \
+    cp "{{ justfile_directory() }}/packages/bridges/dist/vendor.js" \
        "{{ justfile_directory() }}/packages/jukebox/public/dist/vendor.js"
-    cp "{{ justfile_directory() }}/packages/juke-webgpu/vendor/tish_vm_bg.wasm" \
-       "{{ justfile_directory() }}/packages/jukebox/public/dist/tish_vm_bg.wasm"
-    cp "{{ justfile_directory() }}/packages/juke-webgpu/gen/chunk.bin" \
-       "{{ justfile_directory() }}/packages/jukebox/public/dist/chunk.bin"
 
 # Optional: prebuilt Lattish.js (not loaded by boot.js — runtime is inlined in jukebox.js)
 build-lattish-runtime:

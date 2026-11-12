@@ -245,32 +245,42 @@ export fn Jukebox({ debug, rows: initialRows }) {
     if (data === null || containerRef.current === null) { return () => {} }
     if (window.__jukeBridge === null || window.__jukeBridge === undefined) { return () => {} }
 
-    let m = modeRef.current
-    let scene = window.__jukeBridge.createJukeboxScene(containerRef.current, {
-      tracks: data.tracks,
-      nowItem: data.nowItem,
-      onActiveChange: (hasActive) => {
-        if (mountedRef.current) { setShowHints(!hasActive) }
-      },
-      onPlaybackError: showPlaybackError,
-      lighting: m.lighting,
-      zoom: m.zoom,
-      spin: m.spin,
-      debug: debug,
-      showCategories: m.showCategories,
-      zoomTight: m.zoomTight,
-      zoomFlat: m.zoomFlat,
-      audioEnabled: m.audioEnabled,
-      shuffle: m.shuffle,
-      rows: clampRows(rows),
-    })
-    modeRef.current = scene.mode
-    modeRef.current.spin = clampSpin(modeRef.current.spin)
-    modeRef.current.zoomTight = clampZoomTight(modeRef.current.zoomTight)
-    modeRef.current.zoomFlat = clampZoomFlat(modeRef.current.zoomFlat)
-    cleanupRef.current = scene.dispose
+    let cancelled = false
+
+    async fn initScene() {
+      let m = modeRef.current
+      let scene = await window.__jukeBridge.createJukeboxScene(containerRef.current, {
+        tracks: data.tracks,
+        nowItem: data.nowItem,
+        onActiveChange: (hasActive) => {
+          if (mountedRef.current) { setShowHints(!hasActive) }
+        },
+        onPlaybackError: showPlaybackError,
+        lighting: m.lighting,
+        zoom: m.zoom,
+        spin: m.spin,
+        debug: debug,
+        showCategories: m.showCategories,
+        zoomTight: m.zoomTight,
+        zoomFlat: m.zoomFlat,
+        audioEnabled: m.audioEnabled,
+        shuffle: m.shuffle,
+        rows: clampRows(rows),
+      })
+      if (cancelled) {
+        scene.dispose()
+        return
+      }
+      modeRef.current = scene.mode
+      modeRef.current.spin = clampSpin(modeRef.current.spin)
+      modeRef.current.zoomTight = clampZoomTight(modeRef.current.zoomTight)
+      modeRef.current.zoomFlat = clampZoomFlat(modeRef.current.zoomFlat)
+      cleanupRef.current = scene.dispose
+    }
+    initScene()
 
     return () => {
+      cancelled = true
       if (cleanupRef.current !== null) { cleanupRef.current() }
       cleanupRef.current = null
       if (mountedRef.current) { setShowHints(true) }

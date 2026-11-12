@@ -26,12 +26,49 @@ const WORKSPACE = process.env.TISHLANG_WORKSPACE || path.join(process.env.HOME, 
 const ENTRY = path.join(ROOT, 'src/main.tish');
 const OUT = path.join(ROOT, 'gen/chunk.bin');
 
+import { readFileSync, writeFileSync } from 'node:fs';
+
 function compile() {
   mkdirSync(path.dirname(OUT), { recursive: true });
+  console.log('[vite-plugin-tish] Compiling main.tish to bytecode...');
   execFileSync(TISH, ['build', ENTRY, '--target', 'bytecode', '-o', OUT], {
     stdio: 'inherit',
     env: { ...process.env, TISHLANG_WORKSPACE: WORKSPACE },
   });
+
+  const bootTish = path.join(ROOT, 'src/boot.tish');
+  const bootJs = path.join(ROOT, 'src/boot.js');
+  console.log('[vite-plugin-tish] Compiling boot.tish to js...');
+  execFileSync(TISH, ['build', '--target', 'js', bootTish, '-o', bootJs], {
+    stdio: 'inherit',
+    env: { ...process.env, TISHLANG_WORKSPACE: WORKSPACE },
+  });
+
+  console.log('[vite-plugin-tish] Prepending ESM headers to boot.js...');
+  const header = `import init, { start, tick_once } from '../vendor/tish_vm.js';
+import wasmUrl from '../vendor/tish_vm_bg.wasm?url';
+import chunkUrl from '../gen/chunk.bin?url';
+import sceneCommonWGSL from './shaders/scene_common.wgsl?raw';
+import solidWGSL from './shaders/solid.wgsl?raw';
+import cardWGSL from './shaders/card.wgsl?raw';
+import floorWGSL from './shaders/floor.wgsl?raw';
+import trackerWGSL from './shaders/tracker.wgsl?raw';
+import glassWGSL from './shaders/glass.wgsl?raw';
+import categoryWGSL from './shaders/category.wgsl?raw';
+
+const tish_vm = { init, start, tick_once };
+const shaders = {
+  sceneCommon: sceneCommonWGSL,
+  solid: solidWGSL,
+  card: cardWGSL,
+  floor: floorWGSL,
+  tracker: trackerWGSL,
+  glass: glassWGSL,
+  category: categoryWGSL
+};
+`;
+  const code = readFileSync(bootJs, 'utf8');
+  writeFileSync(bootJs, header + '\n' + code);
 }
 
 export default function tishPlugin() {

@@ -1,0 +1,506 @@
+let CARD_W = 3.2
+let CARD_GAP = 0.3
+let ROW_SPACING = 1.4
+let CELL_W = 256
+let CELL_H = 100
+let LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("")
+
+fn sizeCanvas(canvas) {
+  let dpr = Math.min(window.devicePixelRatio || 1, 2)
+  let parent = canvas.parentElement
+  let rect = (parent !== null && parent !== undefined) ? parent.getBoundingClientRect() : null
+  let cssW = canvas.clientWidth || (rect !== null ? rect.width : 0) || window.innerWidth || 1280
+  let cssH = canvas.clientHeight || (rect !== null ? rect.height : 0) || window.innerHeight || 720
+  let w = Math.max(1, Math.floor(cssW * dpr))
+  let h = Math.max(1, Math.floor(cssH * dpr))
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w
+    canvas.height = h
+  }
+}
+
+fn computeCols(trackCount, rows) {
+  if (trackCount <= 0 || rows <= 0) { return 20 }
+  return Math.max(4, Math.ceil(trackCount / rows))
+}
+
+fn trackToCardSong(t, c, r) {
+  let code = LETTERS[c % LETTERS.length] + (r + 1)
+  if (t.titleA && t.titleB) {
+    let copy_t = {}
+    let keys = Object.keys(t)
+    let ki = 0
+    while (ki < keys.length) { copy_t[keys[ki]] = t[keys[ki]]; ki = ki + 1 }
+    copy_t.titleA = t.titleA
+    copy_t.titleB = t.titleB
+    copy_t.code = code
+    return copy_t
+  }
+  let name_str = t.name || ""
+  let words = name_str.split(new RegExp("\\s+")).filter((w) => w !== "")
+  let half = Math.ceil(words.length / 2)
+  let titleA = words.length > 1 ? words.slice(0, half).join(" ") : name_str
+  let titleB = words.length > 1 ? words.slice(half).join(" ") : (t.album || t.name || "")
+  let copy_t2 = {}
+  let keys2 = Object.keys(t)
+  let ki2 = 0
+  while (ki2 < keys2.length) { copy_t2[keys2[ki2]] = t[keys2[ki2]]; ki2 = ki2 + 1 }
+  copy_t2.titleA = titleA
+  copy_t2.titleB = titleB
+  copy_t2.code = code
+  return copy_t2
+}
+
+async fn buildSceneAndAtlas(tracks, rows) {
+  let cols = computeCols(tracks.length, rows)
+  let radius = (cols * (CARD_W + CARD_GAP)) / (2 * Math.PI)
+  let heightTotal = rows * ROW_SPACING + 4
+  let scene = {
+    cols: cols,
+    rows: rows,
+    radius: radius,
+    heightTotal: heightTotal,
+    halfH: heightTotal / 2,
+    floorY: 0 - heightTotal / 2 - 3
+  }
+
+  let atlasW = cols * CELL_W
+  let atlasH = rows * CELL_H
+  let ac = new OffscreenCanvas(atlasW, atlasH)
+  let ctx = ac.getContext("2d")
+  ctx.fillStyle = "#0a0508"
+  ctx.fillRect(0, 0, atlasW, atlasH)
+
+  let generateCardArt = null
+  let preloadCardFonts = null
+  try {
+    let jc = require("@spacedevin/juke-cards")
+    generateCardArt = jc.generateCardArt
+    preloadCardFonts = jc.preloadCardFonts
+  } catch (err_req) {
+    let msg = err_req !== null && err_req !== undefined ? err_req.message : err_req
+    console.warn("[juke-webgpu] juke-cards require failed:", msg)
+  }
+
+  if (!generateCardArt) {
+    console.warn("[juke-webgpu] generateCardArt not available; using synthetic fallback")
+  } else {
+    if (preloadCardFonts) {
+      try {
+        await preloadCardFonts()
+      } catch (err_fonts) {}
+    }
+  }
+
+  let slotIdx = 0
+  let drawnReal = 0
+  let drawnFallback = 0
+  let r = 0
+  while (r < rows) {
+    let c = 0
+    while (c < cols) {
+      let track = tracks[slotIdx] ?? null
+      let ok = false
+      if (track && generateCardArt) {
+        try {
+          let song = trackToCardSong(track, c, r)
+          let result = generateCardArt(song)
+          let art = null
+          if (result !== null && result !== undefined && result.then !== undefined) {
+            let awaited = await result
+            art = awaited !== null && awaited !== undefined ? awaited.canvas : null
+          } else {
+            art = result !== null && result !== undefined ? result.canvas : null
+          }
+          if (art) {
+            ctx.clearRect(c * CELL_W, r * CELL_H, CELL_W, CELL_H)
+            ctx.drawImage(art, c * CELL_W, r * CELL_H)
+            ok = true
+            drawnReal = drawnReal + 1
+          }
+        } catch (err_art) {
+          if (drawnFallback < 3) {
+            let msg = err_art !== null && err_art !== undefined ? err_art.message : err_art
+            console.warn("[juke-webgpu] generateCardArt failed for slot", slotIdx, msg)
+          }
+        }
+      }
+      if (!ok) {
+        let hue = Math.round((c / cols) * 360)
+        let lum = (r % 2 === 0) ? 28 : 20
+        ctx.fillStyle = "hsl(" + hue + ",60%," + lum + "%)"
+        ctx.fillRect(c * CELL_W, r * CELL_H, CELL_W, CELL_H)
+        ctx.strokeStyle = "hsl(" + hue + ",80%,55%)"
+        ctx.lineWidth = 2
+        ctx.strokeRect(c * CELL_W + 2, r * CELL_H + 2, CELL_W - 4, CELL_H - 4)
+        if (track) {
+          let trackName = track.name !== null && track.name !== undefined ? track.name : ""
+          ctx.fillStyle = "hsl(" + hue + ",90%,72%)"
+          ctx.font = "bold " + Math.round(CELL_H * 0.22) + "px ui-monospace,monospace"
+          ctx.fillText(trackName.slice(0, 18), c * CELL_W + 6, r * CELL_H + CELL_H * 0.38)
+        }
+        drawnFallback = drawnFallback + 1
+      }
+      slotIdx = slotIdx + 1
+      c = c + 1
+    }
+    r = r + 1
+  }
+  console.log("[juke-webgpu] atlas: " + drawnReal + " cards via juke-cards, " + drawnFallback + " synthetic fallback")
+  let imgData = ctx.getImageData(0, 0, atlasW, atlasH)
+  let atlasPixels = new Uint8Array(imgData.data.buffer)
+
+  let CATS = ["extended play", "varieties", "your picks", "favorites", "soul", "popular", "hit tunes", "jazz", "country", "rock & roll"]
+  let CAT_W = 256
+  let CAT_H = 64
+  let CAT_N = CATS.length
+  let cc = new OffscreenCanvas(CAT_W, CAT_H * CAT_N)
+  let cctx = cc.getContext("2d")
+  cctx.fillStyle = "#006666"
+  cctx.fillRect(0, 0, CAT_W, CAT_H * CAT_N)
+  cctx.fillStyle = "#ffffff"
+  cctx.font = "bold 28px 'Oswald', sans-serif"
+  cctx.textAlign = "center"
+  cctx.textBaseline = "middle"
+  let cat_i = 0
+  while (cat_i < CAT_N) {
+    cctx.fillText(CATS[cat_i].toUpperCase(), CAT_W / 2, cat_i * CAT_H + CAT_H / 2)
+    cat_i = cat_i + 1
+  }
+  let catImgData = cctx.getImageData(0, 0, CAT_W, CAT_H * CAT_N)
+  let catPixels = new Uint8Array(catImgData.data.buffer)
+
+  return {
+    scene: scene,
+    atlasPixels: atlasPixels,
+    atlasMeta: { w: atlasW, h: atlasH },
+    catPixels: catPixels,
+    catMeta: { w: CAT_W, h: CAT_H * CAT_N },
+    catN: CAT_N
+  }
+}
+
+fn wireInput(canvas, input) {
+  let _dnX = 0
+  let _dnY = 0
+  let _dnT = 0
+  let _moved = false
+  let _dragAxis = "none"
+  let _longTimer = null
+  fn cancelLong() {
+    if (_longTimer) {
+      clearTimeout(_longTimer)
+      _longTimer = null
+    }
+  }
+  canvas.addEventListener("pointerdown", (e) => {
+    cancelLong()
+    input.dragging = true
+    _moved = false
+    _dragAxis = "none"
+    _dnX = e.clientX
+    _dnY = e.clientY
+    _dnT = performance.now()
+    try {
+      canvas.setPointerCapture(e.pointerId)
+    } catch (err_capture) {}
+    let r = canvas.getBoundingClientRect()
+    let nx = ((e.clientX - r.left) / r.width) * 2 - 1
+    let ny = 1 - ((e.clientY - r.top) / r.height) * 2
+    _longTimer = setTimeout(() => {
+      _longTimer = null
+      if (!_moved) {
+        input.longNx = nx
+        input.longNy = ny
+        input.longPressReady = true
+      }
+    }, 500)
+  })
+  addEventListener("pointermove", (e) => {
+    if (!input.dragging) { return }
+    if (Math.hypot(e.clientX - _dnX, e.clientY - _dnY) > 6) {
+      _moved = true
+      cancelLong()
+    }
+    if (_moved && _dragAxis === "none") {
+      _dragAxis = Math.abs(e.movementX) >= Math.abs(e.movementY) ? "h" : "v"
+    }
+    if (_dragAxis === "h" || _dragAxis === "none") {
+      input.lookDx = input.lookDx + e.movementX
+    }
+    if (_dragAxis === "v" || _dragAxis === "none") {
+      input.lightingDy = input.lightingDy + e.movementY
+    }
+  })
+  fn onUp(e) {
+    cancelLong()
+    input.dragging = false
+    if (!_moved && (performance.now() - _dnT) < 350) {
+      let r = canvas.getBoundingClientRect()
+      input.tapNx = ((e.clientX - r.left) / r.width) * 2 - 1
+      input.tapNy = 1 - ((e.clientY - r.top) / r.height) * 2
+      input.tapReady = true
+    }
+  }
+  addEventListener("pointerup", onUp)
+  addEventListener("pointercancel", () => {
+    cancelLong()
+    input.dragging = false
+  })
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault()
+    if (e.ctrlKey) {
+      input.wheel = input.wheel + e.deltaY * 6
+    } else {
+      input.wheel = input.wheel + e.deltaY
+    }
+  }, { passive: false })
+
+  let touches = new Map()
+  let _pinchBase = null
+  canvas.addEventListener("touchstart", (e) => {
+    let t_i = 0
+    while (t_i < e.changedTouches.length) {
+      let t = e.changedTouches[t_i]
+      touches.set(t.identifier, { x: t.clientX, y: t.clientY })
+      t_i = t_i + 1
+    }
+    if (touches.size === 2) {
+      let pts = Array.from(touches.values())
+      _pinchBase = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+    }
+  })
+  canvas.addEventListener("touchmove", (e) => {
+    let t_i = 0
+    while (t_i < e.changedTouches.length) {
+      let t = e.changedTouches[t_i]
+      if (touches.has(t.identifier)) {
+        touches.set(t.identifier, { x: t.clientX, y: t.clientY })
+      }
+      t_i = t_i + 1
+    }
+    if (touches.size === 2 && _pinchBase !== null) {
+      let pts = Array.from(touches.values())
+      let dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+      input.wheel = input.wheel + (_pinchBase - dist) * 1.5
+      _pinchBase = dist
+      e.preventDefault()
+    }
+  }, { passive: false })
+  fn endTouch(e) {
+    let t_i = 0
+    while (t_i < e.changedTouches.length) {
+      let t = e.changedTouches[t_i]
+      touches.delete(t.identifier)
+      t_i = t_i + 1
+    }
+    if (touches.size < 2) {
+      _pinchBase = null
+    }
+  }
+  canvas.addEventListener("touchend", endTouch)
+  canvas.addEventListener("touchcancel", endTouch)
+}
+
+fn showError(container, msg) {
+  let el = container.querySelector(".juke-webgpu-error")
+  if (!el) {
+    el = document.createElement("div")
+    el.className = "juke-webgpu-error"
+    el.style.cssText = "position:absolute;inset:24px;color:#f88;font:13px ui-monospace,monospace;padding:16px;background:rgba(40,5,10,0.85);border:1px solid #f88;border-radius:8px;white-space:pre-wrap;z-index:5;pointer-events:none;overflow:auto;"
+    container.appendChild(el)
+  }
+  el.textContent = "[juke-webgpu] " + String(msg)
+  console.error("[juke-webgpu]", msg)
+}
+
+export fn createJukeboxScene(container, options) {
+  if (options === null || options === undefined) { options = {} }
+  console.log("[juke-webgpu] createJukeboxScene called", { tracks: options.tracks !== null && options.tracks !== undefined ? options.tracks.length : 0, rows: options.rows, debug: options.debug })
+  let tracks = options.tracks ?? []
+  let rows = Math.max(4, Math.min(options.rows ?? 10, 20))
+  let mode = {
+    lighting: options.lighting ?? 0.5,
+    zoom: options.zoom ?? 0,
+    spin: options.spin ?? 0,
+    showCategories: options.showCategories !== false,
+    zoomTight: options.zoomTight ?? 0.95,
+    zoomFlat: options.zoomFlat ?? 0,
+    audioEnabled: options.audioEnabled !== false,
+    shuffle: options.shuffle !== false,
+    debug: !(!options.debug)
+  }
+  let env = { disposed: false }
+  window.__jukeEnv = env
+
+  _init(container, options, tracks, rows, mode, env)["catch"]((e) => {
+    let stack = e !== null && e !== undefined ? (e.stack ?? e.message ?? String(e)) : String(e)
+    showError(container, stack)
+    if (options.onPlaybackError !== null && options.onPlaybackError !== undefined) {
+      let msg = e !== null && e !== undefined && e.message !== undefined ? e.message : String(e)
+      options.onPlaybackError(msg)
+    }
+  })
+
+  return {
+    mode: mode,
+    dispose: () => {
+      env.disposed = true
+      if (env.canvas !== null && env.canvas !== undefined) { env.canvas.remove() }
+      if (env.ro !== null && env.ro !== undefined) { env.ro.disconnect() }
+      let errEl = container.querySelector(".juke-webgpu-error")
+      if (errEl) { errEl.remove() }
+    }
+  }
+}
+
+async fn _init(container, options, tracks, rows, mode, env) {
+  console.log("[juke-webgpu] _init: navigator.gpu?", !(!navigator.gpu))
+  if (!navigator.gpu) {
+    let err = new Error("WebGPU not supported. This browser/device has no navigator.gpu — Chrome/Edge 113+ or Safari 18+ required.")
+    throw err
+  }
+  let adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" })
+  console.log("[juke-webgpu] _init: adapter?", !(!adapter))
+  if (!adapter) {
+    let err = new Error("No WebGPU adapter found. WebGPU is enabled in the browser but the GPU driver did not return a working adapter.")
+    throw err
+  }
+  let device = await adapter.requestDevice()
+  console.log("[juke-webgpu] _init: device acquired")
+  if (env.disposed) { return }
+
+  let canvas = document.createElement("canvas")
+  canvas.style.cssText = "width:100%;height:100%;display:block;touch-action:none;"
+  container.appendChild(canvas)
+  sizeCanvas(canvas)
+  console.log("[juke-webgpu] _init: canvas appended", canvas.width, "x", canvas.height)
+  let ro = new ResizeObserver(() => sizeCanvas(canvas))
+  ro.observe(canvas)
+  env.canvas = canvas
+  env.ro = ro
+
+  let context = canvas.getContext("webgpu")
+  let format = navigator.gpu.getPreferredCanvasFormat()
+  context.configure({ device: device, format: format, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT })
+  device.addEventListener("uncapturederror", (e) => {
+    let m = e.error && e.error.message ? e.error.message : String(e.error)
+    console.error("[juke-webgpu] GPU:", m)
+    showError(container, "GPU validation: " + m)
+  })
+
+  console.log("[juke-webgpu] _init: building atlas")
+  let buildRes = await buildSceneAndAtlas(tracks, rows)
+  console.log("[juke-webgpu] _init: atlas built", buildRes.atlasMeta)
+  if (env.disposed) { return }
+
+  let input = {
+    dragging: false,
+    lookDx: 0,
+    lookDy: 0,
+    lightingDy: 0,
+    wheel: 0,
+    tapNx: 0,
+    tapNy: 0,
+    tapReady: false,
+    longNx: 0,
+    longNy: 0,
+    longPressReady: false
+  }
+  wireInput(canvas, input)
+
+  let sp = () => window.__jukeSpotify || {}
+  let playTrack = (slotIndex) => {
+    let track = tracks[slotIndex]
+    if (!track || mode.debug) { return }
+    let spotifyInstance = sp()
+    if (spotifyInstance.play !== null && spotifyInstance.play !== undefined) {
+      spotifyInstance.play(track.uri, track.contextUri)["catch"]((e) => {
+        if (options.onPlaybackError !== null && options.onPlaybackError !== undefined) {
+          let msg = e !== null && e !== undefined && e.message !== undefined ? e.message : String(e)
+          options.onPlaybackError(msg)
+        }
+      })
+    }
+  }
+  let queueTrack = (slotIndex) => {
+    let track = tracks[slotIndex]
+    if (!track || mode.debug) { return }
+    let spotifyInstance = sp()
+    if (spotifyInstance.addToQueue !== null && spotifyInstance.addToQueue !== undefined) {
+      spotifyInstance.addToQueue(track.uri)["catch"]((e) => {})
+    }
+  }
+
+  console.log("[juke-webgpu] _init: loading wasm runtime from", WASM_URL)
+  try {
+    await tish_vm.init({ module_or_path: WASM_URL })
+  } catch (err_wasm) {
+    let msg = err_wasm !== null && err_wasm !== undefined ? err_wasm.message : err_wasm
+    let err = new Error("Failed to load wasm runtime at " + WASM_URL + ": " + msg)
+    throw err
+  }
+  console.log("[juke-webgpu] _init: wasm runtime loaded")
+  if (env.disposed) { return }
+  let chunk = null
+  try {
+    let r_chunk = await fetch(CHUNK_URL)
+    if (!r_chunk.ok) {
+      let err = new Error("HTTP " + r_chunk.status + " for " + CHUNK_URL)
+      throw err
+    }
+    let chunkBuf = await r_chunk.arrayBuffer()
+    chunk = new Uint8Array(chunkBuf)
+  } catch (err_fetch) {
+    let msg = err_fetch !== null && err_fetch !== undefined ? err_fetch.message : err_fetch
+    let err = new Error("Failed to fetch engine bytecode at " + CHUNK_URL + ": " + msg)
+    throw err
+  }
+  console.log("[juke-webgpu] _init: chunk loaded", chunk.byteLength, "bytes")
+  if (env.disposed) { return }
+
+  let envData = {
+    device: device,
+    queue: device.queue,
+    context: context,
+    format: format,
+    canvas: canvas,
+    shaders: shaders,
+    scene: buildRes.scene,
+    atlasPixels: buildRes.atlasPixels,
+    atlasMeta: buildRes.atlasMeta,
+    catPixels: buildRes.catPixels,
+    catMeta: buildRes.catMeta,
+    catN: buildRes.catN,
+    input: input,
+    mode: mode,
+    playTrack: playTrack,
+    queueTrack: queueTrack,
+    makeU32: (a) => Uint32Array.from(a),
+    zerosF32: (n) => new Float32Array(n),
+    zerosU16: (n) => new Uint16Array(n),
+    makeF32: (a) => Float32Array.from(a),
+    makeU16: (a) => Uint16Array.from(a)
+  }
+  let keys = Object.keys(envData)
+  let ki = 0
+  while (ki < keys.length) {
+    env[keys[ki]] = envData[keys[ki]]
+    ki = ki + 1
+  }
+
+  console.log("[juke-webgpu] _init: starting engine VM")
+  try {
+    tish_vm.start(chunk, env)
+  } catch (err_start) {
+    let msg = err_start !== null && err_start !== undefined ? err_start.message : err_start
+    let err = new Error("Engine VM start() threw: " + msg)
+    throw err
+  }
+  console.log("[juke-webgpu] _init: engine running")
+}
+
+window.__jukeBridge = { createJukeboxScene: createJukeboxScene }
+let __JUKE_WEBGPU_BUILD = "v17-pbr-cooktorrance-" + (new Date()).toISOString().slice(0, 16)
+window.__jukeWebgpuBuild = __JUKE_WEBGPU_BUILD
+console.log("[juke-webgpu] vendor.js loaded — BUILD: " + __JUKE_WEBGPU_BUILD)

@@ -1,0 +1,1465 @@
+import { generateCardArt, xmur3 } from "@spacedevin/juke-cards"
+import { createToneAudio } from "./tone-audio.tish"
+
+let _globalRenderer = null
+let _artCache = new Map()
+
+let TIGHT_FOV_NORMAL = 12
+let TIGHT_FOV_FLAT = 2
+let MIN_SCENE_ROWS = 4
+let MAX_SCENE_ROWS = 20
+
+fn clampSceneRows(n) {
+  let v = Number(n)
+  if (!Number.isFinite(v)) { return 10 }
+  let r = Math.floor(v)
+  if (r < MIN_SCENE_ROWS) { return MIN_SCENE_ROWS }
+  if (r > MAX_SCENE_ROWS) { return MAX_SCENE_ROWS }
+  return r
+}
+
+fn normalizeTracks(tracks) {
+  return Array.isArray(tracks) ? tracks : []
+}
+
+fn spotify() { return window.__jukeSpotify || {} }
+
+async fn initThree(container, tracks, nowItem, onActiveChange, onPlaybackError, mode, rows) {
+  tracks = normalizeTracks(tracks)
+  rows = clampSceneRows(rows)
+  let audio = createToneAudio(mode)
+  let initAudio = audio.initAudio
+  let disposeAudio = audio.disposeAudio
+  let playSelectionSound = audio.playSelectionSound
+  let bindAudioMode = audio.bindAudioMode
+  bindAudioMode()
+  let shuffleInitialized = false
+  mode.setShuffle = (enabled) => {
+    if (mode.debug) { return }
+    spotify().setShuffle(enabled)["catch"]((e) => {})
+  }
+
+  let scene = new THREE.Scene()
+  scene.fog = new THREE.Fog(656648, 100, 300)
+  scene.background = new THREE.Color(656648)
+  let camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000)
+  camera.position.set(0, 5, 60)
+
+  let renderer
+  if (_globalRenderer !== null) {
+    renderer = _globalRenderer
+  } else {
+    renderer = new THREE.WebGPURenderer({ antialias: true, alpha: true, logarithmicDepthBuffer: true })
+    await renderer.init()
+    _globalRenderer = renderer
+  }
+
+  renderer.setSize(window.innerWidth, window.innerHeight)
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+
+  renderer.toneMapping = THREE.NeutralToneMapping
+  renderer.toneMappingExposure = 1.3
+  renderer.shadowMap.enabled = true
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap
+  container.appendChild(renderer.domElement)
+
+  try { container.focus({ preventScroll: true }) } catch (err_focus) {}
+
+  let controls = new OrbitControls(camera, renderer.domElement)
+  controls.enableDamping = true
+  controls.dampingFactor = 0.1
+  controls.minPolarAngle = Math.PI / 2
+  controls.maxPolarAngle = Math.PI / 2
+  controls.enableZoom = false
+  controls.enablePan = false
+  controls.enableRotate = false
+
+  let hemiLight = new THREE.HemisphereLight(16777215, 3355443, 0.5)
+  scene.add(hemiLight)
+  let ambientLight = new THREE.AmbientLight(16777215, 0.0)
+  scene.add(ambientLight)
+  let dirLight = new THREE.DirectionalLight(16772829, 0.5)
+  dirLight.position.set(0, 20, 30)
+  dirLight.castShadow = true
+  dirLight.shadow.mapSize.width = 2048
+  dirLight.shadow.mapSize.height = 2048
+  dirLight.shadow.camera.near = 10
+  dirLight.shadow.camera.far = 300
+  dirLight.shadow.camera.left = 0 - 40
+  dirLight.shadow.camera.right = 40
+  dirLight.shadow.camera.top = 40
+  dirLight.shadow.camera.bottom = 0 - 40
+  dirLight.shadow.bias = 0 - 0.001
+
+  dirLight.shadow.autoUpdate = false
+  dirLight.shadow.needsUpdate = true
+  scene.add(dirLight)
+  let cameraLight = new THREE.DirectionalLight(16777215, 0.0)
+  scene.add(cameraLight)
+  scene.add(cameraLight.target)
+
+  let pointLight1 = new THREE.PointLight(65535, 2.5, 80)
+  pointLight1.position.set(0 - 25, 10, 25)
+  scene.add(pointLight1)
+  let pointLight2 = new THREE.PointLight(16711935, 2.5, 80)
+  pointLight2.position.set(25, 0 - 10, 0 - 25)
+  scene.add(pointLight2)
+
+  let fillWhite = new THREE.DirectionalLight(16777215, 0.0)
+  fillWhite.position.set(0, 30, 50)
+  scene.add(fillWhite)
+  scene.add(fillWhite.target)
+  let fillAmber = new THREE.DirectionalLight(16755285, 0.0)
+  fillAmber.position.set(0 - 40, 20, 20)
+  scene.add(fillAmber)
+  scene.add(fillAmber.target)
+  let fillPink = new THREE.DirectionalLight(16737996, 0.0)
+  fillPink.position.set(40, 20, 20)
+  scene.add(fillPink)
+  scene.add(fillPink.target)
+
+  let fillFrontAmber = new THREE.DirectionalLight(16755285, 0.0)
+  scene.add(fillFrontAmber)
+  scene.add(fillFrontAmber.target)
+
+  let ROWS = rows
+  let MIN_EMPTY = 10
+  let COLS = Math.max(8, Math.ceil((tracks.length + MIN_EMPTY) / ROWS))
+  if (COLS % 2 === 1) { COLS = COLS + 1 }
+
+  let totalCells = COLS * ROWS
+  let emptyCount = totalCells - tracks.length
+  if (emptyCount < 0 || !Number.isFinite(emptyCount)) {
+    while (COLS * ROWS < tracks.length + MIN_EMPTY) { COLS = COLS + 2 }
+    emptyCount = COLS * ROWS - tracks.length
+  }
+  let displayTracks = []
+  let ti = 0
+  while (ti < tracks.length) {
+    displayTracks.push(tracks[ti])
+    ti = ti + 1
+  }
+  let ei = 0
+  let maxEmpty = Math.max(0, emptyCount)
+  while (ei < maxEmpty) {
+    displayTracks.push(null)
+    ei = ei + 1
+  }
+
+  let i = displayTracks.length - 1
+  while (i > 0) {
+    let j = Math.floor(Math.random() * (i + 1))
+    let temp = displayTracks[i]
+    displayTracks[i] = displayTracks[j]
+    displayTracks[j] = temp
+    i = i - 1
+  }
+
+  let CARD_W = 3.2
+  let CARD_H = 1.25
+  let ROW_SPACING = 1.4
+  let COL_ANGLE = (Math.PI * 2) / COLS
+  let R = (COLS * (CARD_W + 0.3)) / (2 * Math.PI)
+  let startY = (ROWS * ROW_SPACING) / 2 - ROW_SPACING / 2
+  let HEIGHT_TOTAL = ROWS * ROW_SPACING + 4
+
+  let jukeboxGroup = new THREE.Group()
+  scene.add(jukeboxGroup)
+
+  let floorCanvas = document.createElement("canvas")
+  floorCanvas.width = 1024
+  floorCanvas.height = 1024
+  let fctx = floorCanvas.getContext("2d")
+  fctx.fillStyle = "#050505"
+  fctx.fillRect(0, 0, 1024, 1024)
+  fctx.fillStyle = "#e8e8e8"
+  let f_i = 0
+  while (f_i < 1024) {
+    let f_j = 0
+    while (f_j < 1024) {
+      if (((f_i / 128 + f_j / 128) % 2) === 0) {
+        fctx.fillRect(f_i, f_j, 128, 128)
+      }
+      f_j = f_j + 128
+    }
+    f_i = f_i + 128
+  }
+
+  let floorTex = new THREE.CanvasTexture(floorCanvas)
+  floorTex.wrapS = THREE.RepeatWrapping
+  floorTex.wrapT = THREE.RepeatWrapping
+  floorTex.repeat.set(16, 16)
+  floorTex.anisotropy = renderer.getMaxAnisotropy()
+  let floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.1, metalness: 0.4, color: 11184810 }))
+  floorMesh.rotation.x = 0 - Math.PI / 2
+  floorMesh.position.y = 0 - HEIGHT_TOTAL / 2 - 3
+  floorMesh.receiveShadow = true
+  scene.add(floorMesh)
+
+  let envCanvas = document.createElement("canvas")
+  envCanvas.width = 1024
+  envCanvas.height = 512
+  let envCtx = envCanvas.getContext("2d")
+  envCtx.fillStyle = "#050203"
+  envCtx.fillRect(0, 0, 1024, 512)
+  let envSeed = xmur3("jukebox-env")
+  let envRnd = () => envSeed() / 4294967296
+  let envRndInt = (max) => Math.floor(envRnd() * max)
+  let envColors = ["#00ffff", "#ff00ff", "#ffffff", "#ffaa00"]
+  let env_i = 0
+  while (env_i < 30) {
+    envCtx.fillStyle = envColors[envRndInt(envColors.length)]
+    envCtx.globalAlpha = 0.2 + envRnd() * 0.8
+    envCtx.fillRect(envRnd() * 1024, envRnd() * 512, 100 + envRnd() * 300, 5 + envRnd() * 20)
+    env_i = env_i + 1
+  }
+  let envTex = new THREE.CanvasTexture(envCanvas)
+  envTex.mapping = THREE.EquirectangularReflectionMapping
+  scene.environment = envTex
+
+  fn buildBrushedAluminumMaps() {
+    let W = 128
+    let H = 512
+    let nc = document.createElement("canvas")
+    nc.width = W
+    nc.height = H
+    let nctx = nc.getContext("2d")
+    let nimg = nctx.createImageData(W, H)
+    let ax = 0
+    while (ax < W) {
+      let tilt = (Math.sin(ax * 12.9898) * 43758.5453) % 1
+      let r_val = Math.round(128 + tilt * 30)
+      let ay = 0
+      while (ay < H) {
+        let grain = (Math.sin(ax * 1.7 + ay * 0.3) * 2 + Math.sin(ay * 5.1) * 1) | 0
+        let idx = (ay * W + ax) * 4
+        nimg.data[idx] = Math.max(0, Math.min(255, r_val + grain))
+        nimg.data[idx + 1] = 128
+        nimg.data[idx + 2] = 250
+        nimg.data[idx + 3] = 255
+        ay = ay + 1
+      }
+      ax = ax + 1
+    }
+    nctx.putImageData(nimg, 0, 0)
+    let normal = new THREE.CanvasTexture(nc)
+    normal.wrapS = THREE.RepeatWrapping
+    normal.wrapT = THREE.RepeatWrapping
+    normal.repeat.set(1, 1)
+
+    let rc = document.createElement("canvas")
+    rc.width = W
+    rc.height = H
+    let rctx = rc.getContext("2d")
+    let rimg = rctx.createImageData(W, H)
+    let rx = 0
+    while (rx < W) {
+      let v = (Math.sin(rx * 78.233) * 43758.5453) % 1
+      let base = Math.round(80 + Math.abs(v) * 80)
+      let ry = 0
+      while (ry < H) {
+        let grain = (Math.sin(rx * 0.9 + ry * 4.3) * 6) | 0
+        let g = Math.max(0, Math.min(255, base + grain))
+        let idx = (ry * W + rx) * 4
+        rimg.data[idx] = g
+        rimg.data[idx + 1] = g
+        rimg.data[idx + 2] = g
+        rimg.data[idx + 3] = 255
+        ry = ry + 1
+      }
+      rx = rx + 1
+    }
+    rctx.putImageData(rimg, 0, 0)
+    let roughness = new THREE.CanvasTexture(rc)
+    roughness.wrapS = THREE.RepeatWrapping
+    roughness.wrapT = THREE.RepeatWrapping
+    roughness.repeat.set(1, 1)
+
+    return { normal: normal, roughness: roughness }
+  }
+
+  let goldMaterial = new THREE.MeshStandardMaterial({ color: 15053916, metalness: 1.0, roughness: 0.15 })
+  let chromeMat = new THREE.MeshStandardMaterial({ color: 15658734, metalness: 1.0, roughness: 0.1 })
+  let tealMaterial = new THREE.MeshStandardMaterial({ color: 26214, metalness: 0.4, roughness: 0.4 })
+  let drumMaterial = new THREE.MeshStandardMaterial({ color: 1118481, metalness: 0.7, roughness: 0.3 })
+  let aluminumMaps = buildBrushedAluminumMaps()
+  let aluminumMat = new THREE.MeshStandardMaterial({
+    color: 11184810,
+    metalness: 0.9,
+    roughness: 0.55,
+    normalMap: aluminumMaps.normal,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughnessMap: aluminumMaps.roughness
+  })
+  let whiteBracketMat = new THREE.MeshStandardMaterial({ color: 15790320, metalness: 0.2, roughness: 0.6 })
+
+  let drumMesh = new THREE.Mesh(new THREE.CylinderGeometry(R + 0.02, R + 0.02, HEIGHT_TOTAL - 1, 64), drumMaterial)
+  drumMesh.receiveShadow = true
+  jukeboxGroup.add(drumMesh)
+  let rimGeo = new THREE.TorusGeometry(R + 0.2, 0.6, 16, 64)
+  let topRim = new THREE.Mesh(rimGeo, goldMaterial)
+  topRim.rotation.x = Math.PI / 2
+  topRim.position.y = HEIGHT_TOTAL / 2
+  topRim.castShadow = true
+  jukeboxGroup.add(topRim)
+  let botRim = new THREE.Mesh(rimGeo, goldMaterial)
+  botRim.rotation.x = Math.PI / 2
+  botRim.position.y = 0 - HEIGHT_TOTAL / 2
+  botRim.castShadow = true
+  jukeboxGroup.add(botRim)
+  let neonGeo = new THREE.TorusGeometry(R + 1.2, 0.15, 16, 64)
+  let neonTop = new THREE.Mesh(neonGeo, new THREE.MeshStandardMaterial({ color: 65535, emissive: 65535, emissiveIntensity: 2.0 }))
+  neonTop.rotation.x = Math.PI / 2
+  neonTop.position.y = HEIGHT_TOTAL / 2 + 0.5
+  jukeboxGroup.add(neonTop)
+  let neonBot = new THREE.Mesh(neonGeo, new THREE.MeshStandardMaterial({ color: 16711935, emissive: 16711935, emissiveIntensity: 2.0 }))
+  neonBot.rotation.x = Math.PI / 2
+  neonBot.position.y = 0 - HEIGHT_TOTAL / 2 - 0.5
+  jukeboxGroup.add(neonBot)
+  jukeboxGroup.add(new THREE.Mesh(new THREE.CylinderGeometry(R + 1.6, R + 1.6, HEIGHT_TOTAL + 2, 64, 1, true), new THREE.MeshPhysicalMaterial({ color: 16777215, transparent: true, opacity: 0.1, roughness: 0.05, metalness: 0.9, clearcoat: 1.0, side: THREE.FrontSide })))
+
+  let tealGeos = []
+  let aluminumGeos = []
+  let chromeGeos = []
+  let Y_UP = new THREE.Vector3(0, 1, 0)
+  let br_i = 0
+  while (br_i < COLS) {
+    let theta = br_i * COL_ANGLE
+    let groupMatrix = new THREE.Matrix4().compose(
+      new THREE.Vector3(Math.sin(theta) * (R + 0.12), 0, Math.cos(theta) * (R + 0.12)),
+      new THREE.Quaternion().setFromAxisAngle(Y_UP, theta),
+      new THREE.Vector3(1, 1, 1)
+    )
+    if ((br_i % 2) === 0) {
+      let b = new THREE.BoxGeometry(0.5, HEIGHT_TOTAL - 2, 0.4)
+      b.applyMatrix4(groupMatrix)
+      tealGeos.push(b)
+      let pipe_i = 0
+      let dxs = [0 - 0.15, 0.15]
+      while (pipe_i < 2) {
+        let dx = dxs[pipe_i]
+        let p = new THREE.BoxGeometry(0.04, HEIGHT_TOTAL - 2, 0.04)
+        p.applyMatrix4(new THREE.Matrix4().multiplyMatrices(groupMatrix, new THREE.Matrix4().setPosition(dx, 0, 0.2)))
+        chromeGeos.push(p)
+        pipe_i = pipe_i + 1
+      }
+    } else {
+      let b = new THREE.BoxGeometry(0.3, HEIGHT_TOTAL - 2, 0.15)
+      b.applyMatrix4(groupMatrix)
+      aluminumGeos.push(b)
+      let s = new THREE.BoxGeometry(0.1, HEIGHT_TOTAL - 2, 0.08)
+      s.applyMatrix4(new THREE.Matrix4().multiplyMatrices(groupMatrix, new THREE.Matrix4().setPosition(0, 0, 0.1)))
+      chromeGeos.push(s)
+    }
+    br_i = br_i + 1
+  }
+  let tealMerged = mergeGeometries(tealGeos, false)
+  let aluminumMerged = mergeGeometries(aluminumGeos, false)
+  let chromeBracketsMerged = mergeGeometries(chromeGeos, false)
+
+  let dg_i = 0
+  while (dg_i < tealGeos.length) { tealGeos[dg_i].dispose(); dg_i = dg_i + 1 }
+  dg_i = 0
+  while (dg_i < aluminumGeos.length) { aluminumGeos[dg_i].dispose(); dg_i = dg_i + 1 }
+  dg_i = 0
+  while (dg_i < chromeGeos.length) { chromeGeos[dg_i].dispose(); dg_i = dg_i + 1 }
+
+  if (tealMerged !== null) {
+    let m = new THREE.Mesh(tealMerged, tealMaterial)
+    m.castShadow = true
+    m.receiveShadow = true
+    jukeboxGroup.add(m)
+  }
+  if (aluminumMerged !== null) {
+    let m = new THREE.Mesh(aluminumMerged, aluminumMat)
+    m.castShadow = true
+    m.receiveShadow = true
+    jukeboxGroup.add(m)
+  }
+  if (chromeBracketsMerged !== null) {
+    let m = new THREE.Mesh(chromeBracketsMerged, chromeMat)
+    m.castShadow = true
+    m.receiveShadow = true
+    jukeboxGroup.add(m)
+  }
+
+  let ringGeos = []
+  let ring_r = 0
+  while (ring_r <= ROWS) {
+    let y = startY - ring_r * ROW_SPACING + ROW_SPACING / 2
+    let g = new THREE.TorusGeometry(R + 0.08, 0.1, 8, 32)
+    g.applyMatrix4(new THREE.Matrix4().compose(
+      new THREE.Vector3(0, y, 0),
+      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2),
+      new THREE.Vector3(1, 1, 1)
+    ))
+    ringGeos.push(g)
+    ring_r = ring_r + 1
+  }
+  let ringsMerged = mergeGeometries(ringGeos, false)
+  dg_i = 0
+  while (dg_i < ringGeos.length) { ringGeos[dg_i].dispose(); dg_i = dg_i + 1 }
+  if (ringsMerged !== null) {
+    let ringsMesh = new THREE.Mesh(ringsMerged, whiteBracketMat)
+    ringsMesh.castShadow = true
+    ringsMesh.receiveShadow = true
+    jukeboxGroup.add(ringsMesh)
+  }
+
+  let ledGeo = new THREE.CylinderGeometry(0.02, 0.02, CARD_W - 0.1, 8)
+  ledGeo.rotateZ(Math.PI / 2)
+  let ledMat = new THREE.MeshBasicMaterial({ color: 1118481 })
+  let localLed1 = new THREE.PointLight(16766336, 0, 15)
+  localLed1.add(new THREE.Mesh(ledGeo, ledMat))
+  jukeboxGroup.add(localLed1)
+  let localLed2 = new THREE.PointLight(16766336, 0, 15)
+  localLed2.add(new THREE.Mesh(ledGeo, ledMat))
+  jukeboxGroup.add(localLed2)
+
+  let TRACKER_R = R + 0.2
+  let TRACKER_Y = HEIGHT_TOTAL / 2 - 0.67
+  let TRACKER_PAIRS = 2
+  let ledBeadGeo = new THREE.SphereGeometry(0.07, 12, 8)
+  let ledBeadMat = new THREE.MeshBasicMaterial({ color: 16772795 })
+
+  let haloCanvas = document.createElement("canvas")
+  haloCanvas.width = 128
+  haloCanvas.height = 128
+  let hctx = haloCanvas.getContext("2d")
+  let haloGrad = hctx.createRadialGradient(64, 64, 0, 64, 64, 64)
+  haloGrad.addColorStop(0.0, "rgba(255, 220, 150, 1.00)")
+  haloGrad.addColorStop(0.25, "rgba(255, 200, 120, 0.55)")
+  haloGrad.addColorStop(0.55, "rgba(255, 180, 100, 0.15)")
+  haloGrad.addColorStop(1.0, "rgba(255, 160, 80,  0.00)")
+  hctx.fillStyle = haloGrad
+  hctx.fillRect(0, 0, 128, 128)
+  let haloTex = new THREE.CanvasTexture(haloCanvas)
+  haloTex.needsUpdate = true
+  let haloMat = new THREE.SpriteMaterial({
+    map: haloTex,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true
+  })
+
+  let trackers = []
+  let tr_i = 0
+  while (tr_i < TRACKER_PAIRS) {
+    let offset = tr_i / TRACKER_PAIRS
+    let dirs = [1, 0 - 1]
+    let dir_i = 0
+    while (dir_i < 2) {
+      let dir = dirs[dir_i]
+      let light = new THREE.PointLight(16766336, 0, 4, 2)
+      light.visible = false
+      jukeboxGroup.add(light)
+      let bead = new THREE.Mesh(ledBeadGeo, ledBeadMat)
+      bead.visible = false
+      jukeboxGroup.add(bead)
+      let halo = new THREE.Sprite(haloMat)
+      halo.scale.set(0.7, 0.7, 1)
+      halo.visible = false
+      jukeboxGroup.add(halo)
+      trackers.push({ light: light, bead: bead, halo: halo, dir: dir, offset: offset })
+      dir_i = dir_i + 1
+    }
+    tr_i = tr_i + 1
+  }
+
+  let queueByUri = new Map()
+  let ATLAS_SIZE = 4096
+  let CELL_W = 256
+  let CELL_H = 100
+  let COLS_PER_ATLAS = 16
+  let ROWS_PER_ATLAS = 40
+  let CELLS_PER_ATLAS = 640
+  let totalSlots = COLS * ROWS
+  let atlasCount = Math.max(1, Math.ceil(totalSlots / CELLS_PER_ATLAS))
+
+  let cards = []
+  let cardByUri = new Map()
+  let activeCard = null
+  let atlases = []
+  let cardInstancedMeshes = []
+
+  fn makeAtlasGeo(capacity) {
+    let geo = new THREE.PlaneGeometry(CARD_W, CARD_H)
+    let aUvRect = new Float32Array(capacity * 4)
+    let inset = 0.5 / ATLAS_SIZE
+    let idx = 0
+    while (idx < capacity) {
+      let col = idx % COLS_PER_ATLAS
+      let row = Math.floor(idx / COLS_PER_ATLAS)
+      aUvRect[idx * 4 + 0] = (col * CELL_W) / ATLAS_SIZE + inset
+      aUvRect[idx * 4 + 1] = 1 - ((row + 1) * CELL_H) / ATLAS_SIZE + inset
+      aUvRect[idx * 4 + 2] = (CELL_W - 1) / ATLAS_SIZE
+      aUvRect[idx * 4 + 3] = (CELL_H - 1) / ATLAS_SIZE
+      idx = idx + 1
+    }
+    geo.setAttribute("aUvRect", new THREE.InstancedBufferAttribute(aUvRect, 4))
+    let aHighlight = new Float32Array(capacity)
+    let aHighlightAttr = new THREE.InstancedBufferAttribute(aHighlight, 1)
+    aHighlightAttr.setUsage(THREE.DynamicDrawUsage)
+    geo.setAttribute("aHighlight", aHighlightAttr)
+    return geo
+  }
+
+  fn makeAtlasMat(texture) {
+    let mat = new THREE.MeshStandardNodeMaterial({ map: texture, roughness: 0.85, metalness: 0 })
+    let tsl = THREE.TSL
+    let aUvRect = tsl.attribute("aUvRect", "vec4")
+    let aHighlight = tsl.attribute("aHighlight", "float")
+    let atlasUv = tsl.uv().mul(aUvRect.zw).add(aUvRect.xy)
+    mat.colorNode = tsl.texture(texture, atlasUv)
+
+    let ASPECT = CARD_W / CARD_H
+    let localUv = tsl.uv()
+    let d = localUv.sub(tsl.vec2(0.5, 1.08)).mul(tsl.vec2(ASPECT, 1.0))
+    let LH = 0.015
+    let rawGlow = tsl.float(LH).div(tsl.float(LH).add(tsl.dot(d, d)))
+    let glow = rawGlow.mul(rawGlow)
+    let highlightEmissive = tsl.vec3(0.0, 3.5, 5.0).mul(aHighlight).mul(glow)
+    mat.emissiveNode = highlightEmissive
+
+    return mat
+  }
+
+  let hiddenMatrix = new THREE.Matrix4().makeScale(0, 0, 0)
+  let a_idx = 0
+  while (a_idx < atlasCount) {
+    let startSlot = a_idx * CELLS_PER_ATLAS
+    let capacity = Math.min(CELLS_PER_ATLAS, totalSlots - startSlot)
+    let canvas = document.createElement("canvas")
+    canvas.width = ATLAS_SIZE
+    canvas.height = ATLAS_SIZE
+    let ctx = canvas.getContext("2d")
+    let texture = new THREE.CanvasTexture(canvas)
+    texture.anisotropy = renderer.getMaxAnisotropy()
+    texture.minFilter = THREE.LinearFilter
+    let geo = makeAtlasGeo(capacity)
+    let mat = makeAtlasMat(texture)
+    let mesh = new THREE.InstancedMesh(geo, mat, capacity)
+    mesh.castShadow = true
+    mesh.receiveShadow = true
+    mesh.frustumCulled = false
+    let inst_i = 0
+    while (inst_i < capacity) {
+      mesh.setMatrixAt(inst_i, hiddenMatrix)
+      inst_i = inst_i + 1
+    }
+    mesh.instanceMatrix.needsUpdate = true
+    jukeboxGroup.add(mesh)
+    cardInstancedMeshes.push(mesh)
+    let highlightAttr = geo.getAttribute("aHighlight")
+    atlases.push({
+      canvas: canvas,
+      ctx: ctx,
+      texture: texture,
+      mesh: mesh,
+      capacity: capacity,
+      cellRefs: Array(capacity).fill(null),
+      highlightCurrent: highlightAttr.array,
+      highlightTarget: new Float32Array(capacity),
+      highlightAttr: highlightAttr,
+      highlightDirty: false
+    })
+    a_idx = a_idx + 1
+  }
+
+  fn slotToAtlas(c, r) {
+    let idx = c * ROWS + r
+    return { atlasIdx: Math.floor(idx / CELLS_PER_ATLAS), cellIdx: idx % CELLS_PER_ATLAS }
+  }
+
+  fn stampCell(atlasIdx, cellIdx, art) {
+    let atlas = atlases[atlasIdx]
+    let col = cellIdx % COLS_PER_ATLAS
+    let row = Math.floor(cellIdx / COLS_PER_ATLAS)
+    atlas.ctx.clearRect(col * CELL_W, row * CELL_H, CELL_W, CELL_H)
+    atlas.ctx.drawImage(art, col * CELL_W, row * CELL_H)
+    atlas.texture.needsUpdate = true
+  }
+
+  let cardDummy = new THREE.Object3D()
+  let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("")
+  let categories = ["extended play", "varieties", "your picks", "favorites", "soul", "popular", "hit tunes", "jazz", "country", "rock & roll"]
+
+  let categoryGroup = new THREE.Group()
+  categoryGroup.visible = mode.showCategories
+  jukeboxGroup.add(categoryGroup)
+
+  let emptySlots = []
+  let queueCards = []
+
+  fn trackToCardSong(t, c, r) {
+    let code = letters[c % letters.length] + (r + 1)
+    if (t.titleA && t.titleB) {
+      let copy_t = {}
+      let keys = Object.keys(t)
+      let ki = 0
+      while (ki < keys.length) { copy_t[keys[ki]] = t[keys[ki]]; ki = ki + 1 }
+      copy_t.titleA = t.titleA
+      copy_t.titleB = t.titleB
+      copy_t.code = code
+      return copy_t
+    }
+    let name_str = t.name || ""
+    let words = name_str.split(new RegExp("\\s+")).filter((w) => w !== "")
+    let half = Math.ceil(words.length / 2)
+    let titleA = words.length > 1 ? words.slice(0, half).join(" ") : name_str
+    let titleB = words.length > 1 ? words.slice(half).join(" ") : (t.album || t.name || "")
+    let copy_t2 = {}
+    let keys2 = Object.keys(t)
+    let ki2 = 0
+    while (ki2 < keys2.length) { copy_t2[keys2[ki2]] = t[keys2[ki2]]; ki2 = ki2 + 1 }
+    copy_t2.titleA = titleA
+    copy_t2.titleB = titleB
+    copy_t2.code = code
+    return copy_t2
+  }
+
+  fn stampSlot(c, r, art) {
+    let theta = 0 - Math.PI + c * COL_ANGLE + COL_ANGLE / 2
+    let pos = slotToAtlas(c, r)
+    stampCell(pos.atlasIdx, pos.cellIdx, art)
+    let x = Math.sin(theta) * (R + 0.05)
+    let z = Math.cos(theta) * (R + 0.05)
+    let y = startY - r * ROW_SPACING
+    cardDummy.position.set(x, y, z)
+    cardDummy.rotation.set(0, theta, 0)
+    cardDummy.scale.set(1, 1, 1)
+    cardDummy.updateMatrix()
+    let atlas = atlases[pos.atlasIdx]
+    atlas.mesh.setMatrixAt(pos.cellIdx, cardDummy.matrix)
+    atlas.mesh.instanceMatrix.needsUpdate = true
+    return { atlasIdx: pos.atlasIdx, cellIdx: pos.cellIdx, y: y, theta: theta }
+  }
+
+  fn buildCard(t, c, r) {
+    let song = trackToCardSong(t, c, r)
+    let cacheKey = song.uri + ":" + song.code
+    let res = _artCache.get(cacheKey)
+    if (!res) {
+      res = generateCardArt(song)
+      _artCache.set(cacheKey, res)
+    }
+    let art = res.canvas
+    let accent = res.accent
+    let bg = res.bg
+    let alt = res.alt
+    let placed = stampSlot(c, r, art)
+    let ref = {
+      userData: {
+        isCard: true,
+        song: song,
+        baseY: placed.y,
+        theta: placed.theta,
+        c: c,
+        r: r,
+        accentColor: accent,
+        bgColor: bg,
+        altColor: alt,
+        accentCol: new THREE.Color(accent),
+        bgCol: new THREE.Color(bg),
+        altCol: new THREE.Color(alt || "#ffffff")
+      },
+      atlasIdx: placed.atlasIdx,
+      cellIdx: placed.cellIdx
+    }
+    atlases[placed.atlasIdx].cellRefs[placed.cellIdx] = ref
+    return ref
+  }
+
+  {
+    let CAT_W = 256
+    let CAT_H = 64
+    let CAT_N = categories.length
+    let catCanvas = document.createElement("canvas")
+    catCanvas.width = CAT_W
+    catCanvas.height = CAT_H * CAT_N
+    let cctx = catCanvas.getContext("2d")
+    cctx.fillStyle = "#006666"
+    cctx.fillRect(0, 0, CAT_W, CAT_H * CAT_N)
+    cctx.fillStyle = "#ffffff"
+    cctx.font = "bold 28px 'Oswald'"
+    cctx.textAlign = "center"
+    cctx.textBaseline = "middle"
+    let cat_i = 0
+    while (cat_i < CAT_N) {
+      cctx.fillText(categories[cat_i].toUpperCase(), CAT_W / 2, cat_i * CAT_H + CAT_H / 2)
+      cat_i = cat_i + 1
+    }
+    let catTex = new THREE.CanvasTexture(catCanvas)
+    catTex.anisotropy = renderer.getMaxAnisotropy()
+    catTex.needsUpdate = true
+
+    let catGeo = new THREE.PlaneGeometry(CARD_W * 0.9, 0.6)
+    let aUvOffset = new Float32Array(COLS)
+    let uo_i = 0
+    while (uo_i < COLS) {
+      aUvOffset[uo_i] = 1 - ((uo_i % CAT_N) + 1) / CAT_N
+      uo_i = uo_i + 1
+    }
+    catGeo.setAttribute("aUvOffset", new THREE.InstancedBufferAttribute(aUvOffset, 1))
+
+    let catScaleY = 1 / CAT_N
+    let tsl = THREE.TSL
+    let catUvOffsetAttr = tsl.attribute("aUvOffset", "float")
+    let catRemappedUv = tsl.uv().toVar()
+    let remappedY = catRemappedUv.y.mul(catScaleY).add(catUvOffsetAttr)
+    let catAtlasUv = tsl.vec2(catRemappedUv.x, remappedY)
+
+    let catMat = new THREE.MeshStandardNodeMaterial({ roughness: 0.7, metalness: 0.1 })
+    catMat.colorNode = tsl.texture(catTex, catAtlasUv)
+    catMat.emissiveNode = tsl.texture(catTex, catAtlasUv).rgb.mul(tsl.vec3(new THREE.Color(16766336))).mul(0.35)
+
+    let catInstanced = new THREE.InstancedMesh(catGeo, catMat, COLS)
+    catInstanced.receiveShadow = true
+    catInstanced.castShadow = false
+    let catDummy = new THREE.Object3D()
+    let ci_i = 0
+    while (ci_i < COLS) {
+      let theta = 0 - Math.PI + ci_i * COL_ANGLE + COL_ANGLE / 2
+      catDummy.position.set(Math.sin(theta) * (R + 0.1), 0 - startY - ROW_SPACING, Math.cos(theta) * (R + 0.1))
+      catDummy.rotation.set(0, theta, 0)
+      catDummy.updateMatrix()
+      catInstanced.setMatrixAt(ci_i, catDummy.matrix)
+      ci_i = ci_i + 1
+    }
+    catInstanced.instanceMatrix.needsUpdate = true
+    categoryGroup.add(catInstanced)
+  }
+
+  let fill_c = 0
+  while (fill_c < COLS) {
+    let fill_r = 0
+    while (fill_r < ROWS) {
+      let idx = fill_c * ROWS + fill_r
+      if (idx >= displayTracks.length) { break }
+      let t = displayTracks[idx]
+      if (t === null) {
+        emptySlots.push({ c: fill_c, r: fill_r })
+      } else {
+        let card = buildCard(t, fill_c, fill_r)
+        cards.push(card)
+        cardByUri.set(card.userData.song.uri, card)
+      }
+      fill_r = fill_r + 1
+    }
+    fill_c = fill_c + 1
+  }
+
+  fn markQueued(card) {
+    let uri = card.userData.song.uri
+    let ref = queueByUri.get(uri)
+    if (!ref) {
+      let pos = slotToAtlas(card.userData.c, card.userData.r)
+      ref = { atlasIdx: pos.atlasIdx, cellIdx: pos.cellIdx }
+      queueByUri.set(uri, ref)
+    }
+    let atlas = atlases[ref.atlasIdx]
+    atlas.highlightTarget[ref.cellIdx] = 1
+    atlas.highlightDirty = true
+  }
+
+  fn unmarkQueued(uri) {
+    let ref = queueByUri.get(uri)
+    if (!ref) { return }
+    let atlas = atlases[ref.atlasIdx]
+    atlas.highlightTarget[ref.cellIdx] = 0
+    atlas.highlightDirty = true
+    queueByUri.delete(uri)
+  }
+
+  let sync_i = 0
+  while (sync_i < cards.length) {
+    let card = cards[sync_i]
+    if (card.userData.song.source === "queue") {
+      markQueued(card)
+    }
+    sync_i = sync_i + 1
+  }
+
+  fn placeIncoming(raw) {
+    let existing = cardByUri.get(raw.uri)
+    if (existing) { return existing }
+    let slot = null
+    if (emptySlots.length > 0) {
+      slot = emptySlots.shift()
+    } else {
+      while (queueCards.length > 0 && queueCards[0] === activeCard) {
+        queueCards.push(queueCards.shift())
+      }
+      if (queueCards.length > 0) {
+        let oldest = queueCards.shift()
+        slot = { c: oldest.userData.c, r: oldest.userData.r }
+        let idx = cards.indexOf(oldest)
+        if (idx >= 0) { cards.splice(idx, 1) }
+        cardByUri.delete(oldest.userData.song.uri)
+      }
+    }
+    if (slot === null) { return null }
+    let card = buildCard(raw, slot.c, slot.r)
+    cards.push(card)
+    cardByUri.set(card.userData.song.uri, card)
+    queueCards.push(card)
+    lastShadowAz = NaN
+    return card
+  }
+
+  let raycaster = new THREE.Raycaster()
+  let mouse = new THREE.Vector2()
+
+  let ledCard = null
+  fn ledMoveTo(card) {
+    let data = card.userData
+    let yTop = data.baseY + CARD_H / 2 - 0.02
+    let yBot = data.baseY - CARD_H / 2 + 0.02
+    localLed1.position.set(Math.sin(data.theta) * (R + 0.14), yTop, Math.cos(data.theta) * (R + 0.14))
+    localLed1.rotation.y = data.theta
+    localLed2.position.set(Math.sin(data.theta) * (R + 0.14), yBot, Math.cos(data.theta) * (R + 0.14))
+    localLed2.rotation.y = data.theta
+  }
+
+  fn syncNowPlaying(item, contextUri) {
+    if (item === null || !item.uri) { return }
+    let match = cardByUri.get(item.uri)
+    if (!match) {
+      let artists_arr = item.artists || []
+      let names_arr = []
+      let artist_idx = 0
+      while (artist_idx < artists_arr.length) {
+        names_arr.push(artists_arr[artist_idx].name)
+        artist_idx = artist_idx + 1
+      }
+      let album_name = ""
+      if (item.album !== null && item.album !== undefined && item.album.name !== undefined) {
+        album_name = item.album.name
+      }
+      match = placeIncoming({
+        uri: item.uri,
+        name: item.name,
+        artist: names_arr.join(", "),
+        album: album_name,
+        source: "now",
+        contextUri: contextUri
+      })
+    }
+    if (!match || match === activeCard) { return }
+    activeCard = match
+    unmarkQueued(match.userData.song.uri)
+    onActiveChange(true)
+    mode.goToActiveCard()
+  }
+
+  async fn selectCard(card) {
+    if (activeCard === card) {
+      activeCard = null
+      onActiveChange(false)
+      return
+    }
+    playSelectionSound()
+    activeCard = card
+    unmarkQueued(card.userData.song.uri)
+    onActiveChange(true)
+    if (mode.zoom < ZOOM_AUTO_THRESHOLD) {
+      mode.zoom = 1
+      mode.goToActiveCard()
+    }
+    if (!mode.debug) {
+      let song = card.userData.song
+      let uri = song.uri
+      let contextUri = song.contextUri
+      try {
+        await spotify().play(uri, contextUri)
+        if (!shuffleInitialized) {
+          shuffleInitialized = true
+          spotify().setShuffle(mode.shuffle)["catch"]((e) => {})
+        }
+      } catch (err) {
+        console.warn("[jukebox] play() failed:", err.message)
+        onPlaybackError(err.message)
+        activeCard = null
+        onActiveChange(false)
+      }
+    }
+  }
+
+  async fn queueCard(card) {
+    if (card === activeCard) { return }
+    let uri = card.userData.song.uri
+    if (queueByUri.has(uri)) {
+      unmarkQueued(uri)
+      return
+    }
+    playSelectionSound()
+    markQueued(card)
+    if (mode.debug) { return }
+    try { await spotify().addToQueue(uri) } catch (e) {}
+  }
+
+  let DRAG_THRESHOLD = 6
+  let TAP_MAX_MS = 350
+  let DOUBLE_TAP_MS = 350
+  let downX = 0
+  let downY = 0
+  let lastX = 0
+  let lastY = 0
+  let isDragging = false
+  let lastTapAt = 0
+  let longPressTimer = null
+  let longPressFired = false
+  let azVelocity = 0
+  let lastMoveTime = 0
+  let MOMENTUM_FRICTION = 3.0
+  let MOMENTUM_EPS = 0.001
+  let activePointers = new Map()
+  let pinchBaseDist = 0
+  let pinchBaseZoom = 0
+  let isPinching = false
+
+  fn getXY(event) {
+    return { x: event.clientX, y: event.clientY }
+  }
+
+  fn applyAzimuthDelta(delta) {
+    let az = Math.atan2(camera.position.x, camera.position.z) + delta
+    let r = Math.hypot(camera.position.x, camera.position.z)
+    camera.position.x = Math.sin(az) * r
+    camera.position.z = Math.cos(az) * r
+  }
+
+  fn cardAtScreenPoint(x, y) {
+    mouse.x = (x / window.innerWidth) * 2 - 1
+    mouse.y = 0 - (y / window.innerHeight) * 2 + 1
+    raycaster.setFromCamera(mouse, camera)
+    let hits = raycaster.intersectObjects(cardInstancedMeshes)
+    if (!hits.length) { return null }
+    let hit = hits[0]
+    let atlasIdx = cardInstancedMeshes.indexOf(hit.object)
+    let cellIdx = hit.instanceId
+    return (atlasIdx >= 0 && cellIdx !== null) ? atlases[atlasIdx].cellRefs[cellIdx] : null
+  }
+
+  fn cancelLongPress() {
+    if (longPressTimer !== null) {
+      clearTimeout(longPressTimer)
+      longPressTimer = null
+    }
+  }
+
+  fn onPointerDown(event) {
+    initAudio()
+    container.focus({ preventScroll: true })
+    let xy = getXY(event)
+    let x = xy.x
+    let y = xy.y
+    if (event.pointerId !== undefined) { activePointers.set(event.pointerId, { x: x, y: y }) }
+    downX = x
+    downY = y
+    lastX = x
+    lastY = y
+    isDragging = true
+    azVelocity = 0
+    lastMoveTime = performance.now()
+    longPressFired = false
+    cancelLongPress()
+    longPressTimer = setTimeout(() => {
+      longPressTimer = null
+      if (isPinching) { return }
+      if (Math.hypot(lastX - downX, lastY - downY) > DRAG_THRESHOLD) { return }
+      let ref = cardAtScreenPoint(downX, downY)
+      if (ref === null) { return }
+      longPressFired = true
+      try { navigator.vibrate(15) } catch (e) {}
+      queueCard(ref)
+    }, TAP_MAX_MS)
+    if (activePointers.size === 2) {
+      let pts = Array.from(activePointers.values())
+      pinchBaseDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+      pinchBaseZoom = mode.zoom
+      isPinching = true
+      controls.enabled = false
+      cancelLongPress()
+    }
+  }
+
+  fn onPointerMove(event) {
+    if (!isDragging) { return }
+    let xy = getXY(event)
+    let x = xy.x
+    let y = xy.y
+    if (event.pointerId !== undefined) { activePointers.set(event.pointerId, { x: x, y: y }) }
+
+    if (isPinching && activePointers.size >= 2) {
+      let pts = Array.from(activePointers.values())
+      let dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+      let ratio = dist / Math.max(pinchBaseDist, 1)
+      mode.zoom = clamp(pinchBaseZoom + (ratio - 1), 0, 1)
+      lastX = x
+      lastY = y
+      return
+    }
+
+    let now = performance.now()
+    let dt = Math.min(0.1, Math.max(0.001, (now - lastMoveTime) / 1000))
+    lastMoveTime = now
+
+    let dx = x - lastX
+    let dy = y - lastY
+    lastX = x
+    lastY = y
+
+    if (longPressTimer !== null && Math.hypot(x - downX, y - downY) > DRAG_THRESHOLD) {
+      cancelLongPress()
+    }
+
+    mode.lighting = clamp(mode.lighting - dy * 0.003, 0, 1)
+
+    if (dx !== 0) {
+      let dragDist = Math.max(0.1, camera.position.length() - R)
+      let halfVFov = (camera.fov * Math.PI) / 360
+      let deltaAz = 0 - (dx / window.innerHeight) * (2 * dragDist * Math.tan(halfVFov)) / R
+      applyAzimuthDelta(deltaAz)
+      azVelocity = deltaAz / dt
+    }
+  }
+
+  fn onPointerUp(event) {
+    if (event.pointerId !== undefined) { activePointers.delete(event.pointerId) }
+    if (activePointers.size < 2 && isPinching) {
+      isPinching = false
+      controls.enabled = true
+    }
+    if (activePointers.size > 0) { return }
+    isDragging = false
+    cancelLongPress()
+    if (longPressFired) {
+      longPressFired = false
+      return
+    }
+    let xy = getXY(event)
+    let x = xy.x
+    let y = xy.y
+    let dx = x - downX
+    let dy = y - downY
+    if (Math.hypot(dx, dy) > DRAG_THRESHOLD) { return }
+    let ref = cardAtScreenPoint(x, y)
+    if (ref !== null) {
+      selectCard(ref)
+      lastTapAt = 0
+      return
+    }
+    let now = Date.now()
+    if (now - lastTapAt < DOUBLE_TAP_MS) {
+      mode.zoom = mode.zoom > 0.5 ? 0 : 1
+      lastTapAt = 0
+    } else {
+      lastTapAt = now
+    }
+  }
+
+  window.addEventListener("pointerdown", onPointerDown)
+  window.addEventListener("pointermove", onPointerMove)
+  window.addEventListener("pointerup", onPointerUp)
+  window.addEventListener("pointercancel", onPointerUp)
+
+  let clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
+  fn onWheel(e) {
+    e.preventDefault()
+    let step = e.ctrlKey ? (0 - e.deltaY * 0.01) : (0 - e.deltaY * 0.0025)
+    mode.zoom = clamp(mode.zoom + step, 0, 1)
+  }
+  renderer.domElement.addEventListener("wheel", onWheel, { passive: false })
+
+  fn applySize() {
+    let vv = window.visualViewport
+    let w = Math.round(vv !== null && vv !== undefined ? vv.width : window.innerWidth)
+    let h = Math.round(vv !== null && vv !== undefined ? vv.height : window.innerHeight)
+    if (w <= 0 || h <= 0) { return }
+    camera.aspect = w / h
+    camera.updateProjectionMatrix()
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    renderer.setSize(w, h, true)
+  }
+
+  let resizeRaf = 0
+  fn scheduleResize() {
+    if (resizeRaf !== 0) { cancelAnimationFrame(resizeRaf) }
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0
+      applySize()
+      requestAnimationFrame(applySize)
+    })
+  }
+
+  fn onVisibilityChange() {
+    if (document.visibilityState === "visible") { scheduleResize() }
+  }
+
+  window.addEventListener("resize", scheduleResize)
+  window.addEventListener("orientationchange", scheduleResize)
+  window.addEventListener("pageshow", scheduleResize)
+  document.addEventListener("visibilitychange", onVisibilityChange)
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", scheduleResize)
+  }
+
+  async fn pollSpotify() {
+    try {
+      let d = await spotify().nowPlaying()
+      if (d !== null && d !== undefined && d.item) {
+        syncNowPlaying(d.item, d.context ? d.context.uri : null)
+      }
+    } catch (err_poll) {}
+  }
+  let pollInterval = null
+  if (!mode.debug) {
+    pollInterval = setInterval(pollSpotify, 8000)
+  }
+
+  let groupRotTarget = null
+  mode.goToActiveCard = () => {
+    if (!activeCard) { return }
+    let curAz = controls.getAzimuthalAngle()
+    groupRotTarget = curAz - activeCard.userData.theta
+    mode.isAutoTransitioning = false
+  }
+  controls.addEventListener("start", () => { groupRotTarget = null })
+
+  let ZOOM_AUTO_THRESHOLD = 0.5
+  let isSceneReady = false
+  fn onSceneReady() {
+    if (nowItem) {
+      activeCard = null
+      syncNowPlaying(nowItem, null)
+    }
+    if (activeCard && mode.zoom < ZOOM_AUTO_THRESHOLD) {
+      mode.zoom = 1
+      mode.goToActiveCard()
+    }
+  }
+
+  let clock = new THREE.Clock()
+  let raf = 0
+  let lastShadowAz = NaN
+  let lastShadowGroupRot = NaN
+  let SHADOW_MOVEMENT_EPS = 0.0005
+
+  let _camOffset = new THREE.Vector3()
+  let _camRight = new THREE.Vector3()
+  let _camLerpTarget = new THREE.Vector3()
+  let _origin = new THREE.Vector3(0, 0, 0)
+  let _tColor1 = new THREE.Color()
+  let _tColor2 = new THREE.Color()
+  let _dColor1 = new THREE.Color(16772829)
+  let _dColor2 = new THREE.Color(11202303)
+  let _rColor1 = new THREE.Color()
+  let _rColor2 = new THREE.Color()
+  let _scratchA = new THREE.Color()
+  let _scratchB = new THREE.Color()
+  let _scratchC = new THREE.Color()
+  let _ambientWarm = new THREE.Color(16756832)
+  let _camLightWarm = new THREE.Color(16758904)
+  let _ledBase = new THREE.Color(16766336)
+  let _ledTgt = new THREE.Color()
+
+  fn animate() {
+    raf = requestAnimationFrame(animate)
+    if (!isSceneReady) {
+      isSceneReady = true
+      onSceneReady()
+    }
+
+    let targetMinPolar = Math.PI / 2 + (Math.PI / 6 - Math.PI / 2) * (1 - mode.zoom)
+    let targetMaxPolar = Math.PI / 2 + 0.1 * (1 - mode.zoom)
+    controls.minPolarAngle = controls.minPolarAngle + (targetMinPolar - controls.minPolarAngle) * 0.1
+    controls.maxPolarAngle = controls.maxPolarAngle + (targetMaxPolar - controls.maxPolarAngle) * 0.1
+    if (controls.minPolarAngle > controls.maxPolarAngle) { controls.minPolarAngle = controls.maxPolarAngle }
+
+    if (groupRotTarget !== null) {
+      let delta = groupRotTarget - jukeboxGroup.rotation.y
+      while (delta > Math.PI) { delta = delta - Math.PI * 2 }
+      while (delta < (0 - Math.PI)) { delta = delta + Math.PI * 2 }
+      if (Math.abs(delta) < 0.002) {
+        jukeboxGroup.rotation.y = groupRotTarget
+        groupRotTarget = null
+      } else {
+        jukeboxGroup.rotation.y = jukeboxGroup.rotation.y + delta * 0.1
+      }
+    }
+
+    let dt = clock.getDelta()
+
+    if (mode.spin) {
+      let radPerSec = (mode.spin * 2 * Math.PI) / COLS
+      applyAzimuthDelta(radPerSec * dt)
+    }
+
+    if (!isDragging && azVelocity !== 0) {
+      applyAzimuthDelta(azVelocity * dt)
+      azVelocity = azVelocity * Math.exp((0 - MOMENTUM_FRICTION) * dt)
+      if (Math.abs(azVelocity) < MOMENTUM_EPS) { azVelocity = 0 }
+    }
+
+    controls.update()
+    if (categoryGroup.visible !== mode.showCategories) { categoryGroup.visible = mode.showCategories }
+
+    let az = controls.getAzimuthalAngle()
+    let dist = camera.position.length()
+    scene.fog.near = dist + 30
+    scene.fog.far = dist + 250
+
+    {
+      let z = mode.zoom
+      let tightFOV = TIGHT_FOV_NORMAL + (TIGHT_FOV_FLAT - TIGHT_FOV_NORMAL) * mode.zoomFlat
+      let targetFOV = 45 + (tightFOV - 45) * z
+      camera.fov = camera.fov + (targetFOV - camera.fov) * 0.12
+      camera.updateProjectionMatrix()
+      let vFOV = (camera.fov * Math.PI) / 180
+      let tanHalfVFov = Math.tan(vFOV / 2)
+      let hDist = (HEIGHT_TOTAL + 1) / (2 * tanHalfVFov)
+      let wDist = (R * 2 + 4) / (2 * tanHalfVFov * camera.aspect)
+      let fitDist = Math.max(hDist, wDist)
+      let tightDist = hDist * mode.zoomTight
+      let targetDist = fitDist + (tightDist - fitDist) * z
+      let tx = Math.sin(az) * (R + targetDist)
+      let tz = Math.cos(az) * (R + targetDist)
+      _camLerpTarget.set(tx, 0, tz)
+      camera.position.lerp(_camLerpTarget, 0.12)
+      controls.target.lerp(_origin, 0.12)
+    }
+
+    _camOffset.subVectors(controls.target, camera.position)
+    _camRight.crossVectors(_camOffset, camera.up).normalize()
+    let offsetDist = _camOffset.length() * 0.6
+    cameraLight.position.copy(camera.position).addScaledVector(_camRight, offsetDist)
+    cameraLight.target.position.copy(controls.target)
+
+    let t = clock.getElapsedTime()
+    let L = mode.lighting
+    let ftt = (fit, tight) => fit + (tight - fit) * mode.zoom
+
+    fillWhite.intensity = fillWhite.intensity + ((L * 0.15) - fillWhite.intensity) * 0.05
+    fillAmber.intensity = fillAmber.intensity + ((L * 0.15) - fillAmber.intensity) * 0.05
+    fillPink.intensity = fillPink.intensity + ((L * 1.4) - fillPink.intensity) * 0.05
+    fillFrontAmber.intensity = fillFrontAmber.intensity + ((L * 0.30) - fillFrontAmber.intensity) * 0.05
+
+    let neonTarget = 0.5 + L * 5.0
+    let neonEmissive = 1.0 + L * 3.5
+    pointLight1.intensity = pointLight1.intensity + (neonTarget - pointLight1.intensity) * 0.05
+    pointLight2.intensity = pointLight2.intensity + (neonTarget - pointLight2.intensity) * 0.05
+    neonTop.material.emissiveIntensity = neonEmissive
+    neonBot.material.emissiveIntensity = neonEmissive
+
+    let dHemi = ftt(0.95, 0.0)
+    let dDir = ftt(1.5, 0.0)
+    let dAmb = ftt(0.0, 1.1)
+    let dCam = ftt(0.0, 0.4)
+
+    let rHemi = 0
+    let rDir = 0
+    if (activeCard) {
+      _scratchA.copy(activeCard.userData.accentCol)
+      _scratchB.copy(activeCard.userData.bgCol)
+      _scratchC.copy(activeCard.userData.altCol)
+      let cycle = (Math.sin(t * 1.5) + 1) / 2
+      _rColor1.lerpColors(_scratchA, _scratchB, cycle)
+      _rColor2.lerpColors(_scratchB, _scratchC, 1 - cycle)
+      rHemi = ftt(0.05, 0.0)
+      rDir = ftt(0.05, 0.0)
+    } else {
+      _rColor1.setHSL((t * 0.1) % 1, 0.95, 0.55)
+      _rColor2.setHSL(((t * 0.1) + 0.5) % 1, 0.95, 0.55)
+      rHemi = ftt(0.15, 0.0)
+      rDir = ftt(0.25, 0.0)
+    }
+
+    let targetHemi = dHemi * (1 - L) + rHemi * L
+    let targetDir = dDir * (1 - L) + rDir * L
+    let targetAmbient = dAmb * (1 - L)
+    let targetCamLight = dCam * (1 - L)
+    hemiLight.intensity = hemiLight.intensity + (targetHemi - hemiLight.intensity) * 0.05
+    dirLight.intensity = dirLight.intensity + (targetDir - dirLight.intensity) * 0.05
+    ambientLight.intensity = ambientLight.intensity + (targetAmbient - ambientLight.intensity) * 0.05
+    ambientLight.color.lerp(_ambientWarm, 0.05)
+    cameraLight.intensity = cameraLight.intensity + (targetCamLight - cameraLight.intensity) * 0.05
+    cameraLight.color.lerp(_camLightWarm, 0.05)
+
+    _tColor1.lerpColors(_dColor1, _rColor1, L)
+    _tColor2.lerpColors(_dColor2, _rColor2, L)
+
+    dirLight.position.set(Math.sin(az) * 100, 100, Math.cos(az) * 100)
+    let azOff = az + Math.PI / 2.5
+    fillFrontAmber.position.set(Math.sin(azOff) * 35, 22, Math.cos(azOff) * 35)
+    pointLight1.color.lerp(_tColor1, 0.03)
+    neonTop.material.color.lerp(_tColor1, 0.03)
+    neonTop.material.emissive.lerp(_tColor1, 0.03)
+    pointLight2.color.lerp(_tColor2, 0.03)
+    neonBot.material.color.lerp(_tColor2, 0.03)
+    neonBot.material.emissive.lerp(_tColor2, 0.03)
+
+    if (activeCard) {
+      if (ledCard !== activeCard) {
+        localLed1.intensity = localLed1.intensity + (0 - localLed1.intensity) * 0.2
+        localLed2.intensity = localLed2.intensity + (0 - localLed2.intensity) * 0.2
+        if (localLed1.intensity < 0.05) {
+          ledMoveTo(activeCard)
+          ledCard = activeCard
+        }
+      } else {
+        localLed1.intensity = localLed1.intensity + (5.0 - localLed1.intensity) * 0.1
+        localLed2.intensity = localLed2.intensity + (5.0 - localLed2.intensity) * 0.1
+      }
+      _scratchA.copy(activeCard.userData.accentCol)
+      _ledTgt.copy(_ledBase).lerp(_scratchA, 0.15)
+      ledMat.color.lerp(_ledTgt, 0.1)
+      localLed1.color.lerp(_ledTgt, 0.1)
+      localLed2.color.lerp(_ledTgt, 0.1)
+
+      let TRACKER_SPEED = 0.4
+      let thetaActive = activeCard.userData.theta
+      let tr_idx = 0
+      while (tr_idx < trackers.length) {
+        let tr = trackers[tr_idx]
+        tr.light.visible = true
+        tr.bead.visible = true
+        tr.halo.visible = true
+        let progress = (t * TRACKER_SPEED + tr.offset) % 1
+        let ang = thetaActive + tr.dir * Math.PI * (1 - progress)
+        let x = Math.sin(ang) * TRACKER_R
+        let z = Math.cos(ang) * TRACKER_R
+        tr.light.position.set(x, TRACKER_Y, z)
+        tr.bead.position.set(x, TRACKER_Y, z)
+        tr.halo.position.set(x, TRACKER_Y, z)
+        tr.light.intensity = 8 + Math.sin(progress * Math.PI) * 16
+        tr.light.color.lerp(_ledTgt, 0.1)
+        let haloPulse = 0.6 + Math.sin(progress * Math.PI) * 0.6
+        tr.halo.material.opacity = haloPulse
+        tr_idx = tr_idx + 1
+      }
+    } else {
+      localLed1.intensity = localLed1.intensity + (0 - localLed1.intensity) * 0.1
+      localLed2.intensity = localLed2.intensity + (0 - localLed2.intensity) * 0.1
+      if (localLed1.intensity < 0.05) { ledCard = null }
+      let tr_idx = 0
+      while (tr_idx < trackers.length) {
+        let tr = trackers[tr_idx]
+        tr.light.visible = false
+        tr.light.intensity = 0
+        tr.bead.visible = false
+        tr.halo.visible = false
+        tr_idx = tr_idx + 1
+      }
+    }
+
+    let at_idx = 0
+    while (at_idx < atlases.length) {
+      let atlas = atlases[at_idx]
+      if (atlas.highlightDirty) {
+        let cur = atlas.highlightCurrent
+        let tgt = atlas.highlightTarget
+        let stillFading = false
+        let cell_i = 0
+        while (cell_i < atlas.capacity) {
+          let target = tgt[cell_i]
+          let current = cur[cell_i]
+          if (target !== current) {
+            let factor = target > current ? 0.1 : 0.2
+            let next = current + (target - current) * factor
+            if (Math.abs(target - next) < 0.005) {
+              cur[cell_i] = target
+            } else {
+              cur[cell_i] = next
+              stillFading = true
+            }
+          }
+          cell_i = cell_i + 1
+        }
+        atlas.highlightAttr.needsUpdate = true
+        atlas.highlightDirty = stillFading
+      }
+      at_idx = at_idx + 1
+    }
+
+    let groupRot = jukeboxGroup.rotation.y
+    if (Math.abs(az - lastShadowAz) > SHADOW_MOVEMENT_EPS ||
+        Math.abs(groupRot - lastShadowGroupRot) > SHADOW_MOVEMENT_EPS ||
+        Number.isNaN(lastShadowAz)) {
+      dirLight.shadow.needsUpdate = true
+      lastShadowAz = az
+      lastShadowGroupRot = groupRot
+    }
+    renderer.render(scene, camera)
+  }
+  animate()
+
+  return () => {
+    cancelAnimationFrame(raf)
+    cancelLongPress()
+    if (pollInterval !== null) { clearInterval(pollInterval) }
+    window.removeEventListener("pointerdown", onPointerDown)
+    window.removeEventListener("pointermove", onPointerMove)
+    window.removeEventListener("pointerup", onPointerUp)
+    window.removeEventListener("pointercancel", onPointerUp)
+    window.removeEventListener("resize", scheduleResize)
+    window.removeEventListener("orientationchange", scheduleResize)
+    window.removeEventListener("pageshow", scheduleResize)
+    document.removeEventListener("visibilitychange", onVisibilityChange)
+    if (window.visualViewport) {
+      window.visualViewport.removeEventListener("resize", scheduleResize)
+    }
+    if (resizeRaf !== 0) { cancelAnimationFrame(resizeRaf) }
+    renderer.domElement.removeEventListener("wheel", onWheel)
+    disposeAudio()
+
+    scene.traverse((obj) => {
+      if (obj.geometry && obj.geometry.dispose) { obj.geometry.dispose() }
+      let mats = Array.isArray(obj.material) ? obj.material : (obj.material ? [obj.material] : [])
+      let mat_i = 0
+      while (mat_i < mats.length) {
+        let m = mats[mat_i]
+        let keys = ["map", "emissiveMap", "normalMap", "roughnessMap", "metalnessMap", "alphaMap", "aoMap", "bumpMap", "displacementMap", "envMap"]
+        let key_i = 0
+        while (key_i < keys.length) {
+          let k = keys[key_i]
+          if (m[k] && m[k].dispose) { m[k].dispose() }
+          key_i = key_i + 1
+        }
+        if (m.dispose) { m.dispose() }
+        mat_i = mat_i + 1
+      }
+    })
+    if (scene.environment && scene.environment.dispose) { scene.environment.dispose() }
+    if (scene.background && scene.background.dispose) { scene.background.dispose() }
+    container.removeChild(renderer.domElement)
+  }
+}
+
+export async fn createJukeboxScene(container, options) {
+  if (options === null || options === undefined) { options = {} }
+  let tracks = normalizeTracks(options.tracks)
+  let nowItem = options.nowItem ?? null
+  let onActiveChange = options.onActiveChange
+  if (onActiveChange === null || onActiveChange === undefined) {
+    onActiveChange = () => {}
+  }
+  let onPlaybackError = options.onPlaybackError
+  if (onPlaybackError === null || onPlaybackError === undefined) {
+    onPlaybackError = () => {}
+  }
+  let mode = {
+    lighting: options.lighting ?? 0.5,
+    zoom: options.zoom ?? 0,
+    spin: options.spin ?? 0,
+    debug: !(!options.debug),
+    showCategories: options.showCategories !== false,
+    zoomTight: options.zoomTight ?? 0.95,
+    zoomFlat: options.zoomFlat ?? 0,
+    audioEnabled: options.audioEnabled !== false,
+    shuffle: options.shuffle !== false
+  }
+  let rows = clampSceneRows(options.rows ?? 10)
+  let dispose = await initThree(container, tracks, nowItem, onActiveChange, onPlaybackError, mode, rows)
+  return { dispose: dispose, mode: mode }
+}

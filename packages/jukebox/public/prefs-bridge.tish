@@ -1,0 +1,42 @@
+let KEY = "jukebox_prefs"
+
+fn load() {
+  try {
+    let raw = localStorage.getItem(KEY)
+    if (!raw) {
+      let empty = {}
+      return empty
+    }
+    let p = JSON.parse(raw)
+    if (p && typeof p === "object") {
+      return p
+    }
+    let empty2 = {}
+    return empty2
+  } catch (e) {
+    let empty3 = {}
+    return empty3
+  }
+}
+
+fn save(patch) {
+  if (!patch || typeof patch !== "object") { return }
+  try {
+    let out = load()
+    let keys = Object.keys(patch)
+    let ki = 0
+    while (ki < keys.length) {
+      let k = keys[ki]
+      let v = patch[k]
+      if (v !== null && v !== undefined) {
+        out[k] = v
+      }
+      ki = ki + 1
+    }
+    localStorage.setItem(KEY, JSON.stringify(out))
+  } catch (e2) {
+    /* quota / private mode */
+  }
+}
+
+globalThis.__jukePrefs = { load: load, save: save, KEY: KEY }
